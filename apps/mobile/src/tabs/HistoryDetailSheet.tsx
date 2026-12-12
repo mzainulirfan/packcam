@@ -183,7 +183,7 @@ export function HistoryDetailSheet({
           </div>
           <SheetDescription className="sr-only">Detail dokumentasi untuk resi {target.resiNumber}.</SheetDescription>
         </SheetHeader>
-        <div className="history-detail-body grid gap-4 overflow-y-auto px-4 pb-6 pt-3">
+        <div className="history-detail-body grid gap-4 px-4 pb-6 pt-3">
           {target.rows.map((record) => {
             const chatSend = chatSendByRecordingId?.get(record.id)
             const sharePreparing = preparingShareFileIds.has(record.id)
