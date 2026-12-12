@@ -39,12 +39,13 @@
 .history-card-footer button { padding-inline: 8px; font-size: 12px; font-weight: 600; }
 .history-loading { display: grid; min-height: 160px; place-items: center; border: 1px dashed var(--op-hairline); border-radius: 12px; font-size: 14px; color: var(--op-mute); }
 .history-sheet { max-height: 90dvh; border-radius: 16px 16px 0 0; background: var(--op-canvas); box-shadow: 0 -16px 48px -12px #0005, 0 0 0 1px var(--op-hairline); }
+.history-detail-sheet { height: min(90vh, 760px); height: min(90dvh, 760px); min-height: 0; overflow: hidden; gap: 0; }
 .history-filter-sheet, .history-scan-sheet { overflow-y: auto; padding-bottom: env(safe-area-inset-bottom); }
 .history-sheet .text-\[11px\] { font-size: 12px; line-height: 1.6; }
 .history-sheet [data-slot='sheet-title'] { font-size: 20px; font-weight: 650; letter-spacing: -.025em; }
 .history-sheet .history-detail-resi { font-family: 'JetBrains Mono', monospace; font-size: 17px; overflow-wrap: anywhere; }
 .history-detail-sheet > [data-slot='sheet-header'] { flex-shrink: 0; }
-.history-detail-body { min-height: 0; padding-bottom: max(24px, env(safe-area-inset-bottom)); }
+.history-detail-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; padding-bottom: max(24px, env(safe-area-inset-bottom)); }
 .history-detail-body article { border-radius: 10px; }
 .history-detail-sheet button[aria-label] { min-width: 44px; flex-shrink: 0; }
 .history-detail-actions { border-top: 1px solid var(--op-hairline); padding-top: 12px; }
