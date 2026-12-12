@@ -829,18 +829,20 @@ async function prepareRecordingShareFileInternal(id: string): Promise<PreparedSh
 }
 
 export function prepareRecordingShareFile(id: string) {
-  const activePreparation = shareFilePreparationLocks.get(id)
-  if (activePreparation) {
-    return activePreparation
-  }
-
-  const preparation = prepareRecordingShareFileInternal(id).finally(() => {
-    if (shareFilePreparationLocks.get(id) === preparation) {
-      shareFilePreparationLocks.delete(id)
+  return waitForRecordingWatermark(id).then(() => {
+    const activePreparation = shareFilePreparationLocks.get(id)
+    if (activePreparation) {
+      return activePreparation
     }
+
+    const preparation = prepareRecordingShareFileInternal(id).finally(() => {
+      if (shareFilePreparationLocks.get(id) === preparation) {
+        shareFilePreparationLocks.delete(id)
+      }
+    })
+    shareFilePreparationLocks.set(id, preparation)
+    return preparation
   })
-  shareFilePreparationLocks.set(id, preparation)
-  return preparation
 }
 
 export function invalidateCompletedRecordingsForResi(resiNumber: string) {

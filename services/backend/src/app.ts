@@ -1231,8 +1231,6 @@ app.post('/api/recordings/:id/finalize', async (req, res) => {
     if (!finalized) {
       return sendError(res, 404, 'Recording tidak ditemukan setelah finalize.')
     }
-    await waitForRecordingWatermark(finalized.id)
-
     return sendOk(res, getRecordingById(finalized.id) ?? finalized)
   } catch (error) {
     return sendError(res, 400, error instanceof Error ? error.message : 'Gagal finalize recording.')
