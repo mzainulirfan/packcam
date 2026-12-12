@@ -9,7 +9,7 @@ import { selectHistoryActivityWindow } from './historyWindow'
 import { DEFAULT_APP_SETTINGS, DEFAULT_SYSTEM_CONFIG } from '@pakti/shared/defaults'
 import type { AppSettings, ShopeeOrder } from '@pakti/types'
 
-import { calculatePackingPayForOrder, clearAllData, clearLastError, clearScanData, authenticateOperator, appendRecordingChunk, cancelPackerAdjustment, cancelPackingPaymentDraft, closePackingSession, confirmPackingPaymentDraft, createPackerAdjustment, createPackingPayment, createPackingPaymentDraft, createPackingPayRule, createPackingSession, createRecordingDraft, createScanLog, createSession, deleteOperatorProfile, deletePackingPayRule, deletePackingSession, deleteRecording, deleteSessionById, deleteShopeeOrderByOrderNumber, finalizeRecording, getActivePackingSession, getBootstrapStatus, getChatSendStats, getDashboardSummary, getHealthSnapshot, getNextPendingShippingChatSend, getPackingPaymentById, getPackingPaymentDraftById, getPackingSessionById, getRecordingById, getShopeeOrderByOrderNumber, getShopeeOrderByResi, getShopeeOrderStats, getShippingChatSendStats, importShopeeOrders, invalidateCompletedRecordingsForResi, listChatSendsByRecordingIds, listOperatorProfiles, listPackerAdjustments, listPackingOperators, listPackingPayRules, listPackingPaymentDrafts, listPackingPayments, listPackingSessions, listPackingSessionsForOperator, listPendingChatSends, listRecentChatSends, listRecentShippingChatSends, listRecentShopeeOrders, listRecordings, listRecordingsByResi, listScanLogs, listShopeeOrderResisByOrderNumberSearch, mergePackingSessions, prepareBundledRecordingChatSend, prepareReadyRecordingChatSendsForToday, prepareRecordingShareFile, prepareShippingChatSends, readLastError, readSettings, readSystemConfig, reportLastError, recoverRecordingDraft, reopenPackingSession, resolveSession, resetOperatorPassword, retryChatSend, retryShippingChatSend, savePackingPhotoRecord, saveSettings, saveSystemConfig, updateChatSendStatus, updatePackingPayRule, updatePackingRecordingPayRule, updateSessionTaskType, updateShippingChatSendStatus, upsertOperatorProfile } from './store'
+import { calculatePackingPayForOrder, clearAllData, clearLastError, clearScanData, authenticateOperator, appendRecordingChunk, cancelPackerAdjustment, cancelPackingPaymentDraft, closePackingSession, confirmPackingPaymentDraft, createPackerAdjustment, createPackingPayment, createPackingPaymentDraft, createPackingPayRule, createPackingSession, createRecordingDraft, createScanLog, createSession, deleteOperatorProfile, deletePackingPayRule, deletePackingSession, deleteRecording, deleteSessionById, deleteShopeeOrderByOrderNumber, finalizeRecording, getActivePackingSession, getBootstrapStatus, getChatSendStats, getDashboardSummary, getHealthSnapshot, getNextPendingShippingChatSend, getPackingPaymentById, getPackingPaymentDraftById, getPackingSessionById, getRecordingById, getShopeeOrderByOrderNumber, getShopeeOrderByResi, getShopeeOrderStats, getShippingChatSendStats, importShopeeOrders, invalidateCompletedRecordingsForResi, listChatSendsByRecordingIds, listOperatorProfiles, listPackerAdjustments, listPackingOperators, listPackingPayRules, listPackingPaymentDrafts, listPackingPayments, listPackingSessions, listPackingSessionsForOperator, listPendingChatSends, listRecentChatSends, listRecentShippingChatSends, listRecentShopeeOrders, listRecordings, listRecordingsByResi, listScanLogs, listShopeeOrderResisByOrderNumberSearch, mergePackingSessions, prepareBundledRecordingChatSend, prepareReadyRecordingChatSendsForToday, prepareRecordingShareFile, prepareShippingChatSends, readLastError, readSettings, readSystemConfig, reportLastError, recoverRecordingDraft, reopenPackingSession, resolveSession, resetOperatorPassword, retryChatSend, retryShippingChatSend, savePackingPhotoRecord, saveSettings, saveSystemConfig, updateChatSendStatus, updatePackingPayRule, updatePackingRecordingPayRule, updateSessionTaskType, updateShippingChatSendStatus, upsertOperatorProfile, waitForRecordingWatermark } from './store'
 import type { ShippingChatOrderInput } from './store/shippingChatSendStore'
 import { clearSessionCookie, getRequestSessionId, normalizeRole, readStringField, sendError, sendOk, setSessionCookie } from './http'
 import type { HttpSession } from './http'
@@ -1206,7 +1206,7 @@ app.post('/api/recordings/:id/chunks', upload.single('chunk'), (req, res) => {
   }
 })
 
-app.post('/api/recordings/:id/finalize', (req, res) => {
+app.post('/api/recordings/:id/finalize', async (req, res) => {
   const session = getRequestSession(req)
   if (!session) {
     return sendError(res, 401, 'Sesi login diperlukan.')
@@ -1228,14 +1228,18 @@ app.post('/api/recordings/:id/finalize', (req, res) => {
       endTime: typeof req.body?.endTime === 'string' ? req.body.endTime : undefined,
       note: typeof req.body?.note === 'string' ? req.body.note : undefined,
     })
+    if (!finalized) {
+      return sendError(res, 404, 'Recording tidak ditemukan setelah finalize.')
+    }
+    await waitForRecordingWatermark(finalized.id)
 
-    return sendOk(res, finalized)
+    return sendOk(res, getRecordingById(finalized.id) ?? finalized)
   } catch (error) {
     return sendError(res, 400, error instanceof Error ? error.message : 'Gagal finalize recording.')
   }
 })
 
-app.post('/api/recordings/packing-photo', requireSession, upload.single('photo'), (req, res) => {
+app.post('/api/recordings/packing-photo', requireSession, upload.single('photo'), async (req, res) => {
   const session = getRequestSession(req)
   if (!session) {
     return sendError(res, 401, 'Sesi login diperlukan.')
@@ -1259,13 +1263,17 @@ app.post('/api/recordings/packing-photo', requireSession, upload.single('photo')
       photo: req.file.buffer,
       note: typeof req.body?.note === 'string' ? req.body.note : null,
     })
-    return sendOk(res, saved)
+    if (!saved) {
+      return sendError(res, 500, 'Foto tersimpan tanpa data recording.')
+    }
+    await waitForRecordingWatermark(saved.id)
+    return sendOk(res, getRecordingById(saved.id) ?? saved)
   } catch (error) {
     return sendError(res, 400, error instanceof Error ? error.message : 'Gagal menyimpan foto packing.')
   }
 })
 
-app.post('/api/recordings/:id/recover', (req, res) => {
+app.post('/api/recordings/:id/recover', async (req, res) => {
   const session = getRequestSession(req)
   if (!session) {
     return sendError(res, 401, 'Sesi login diperlukan.')
@@ -1288,7 +1296,8 @@ app.post('/api/recordings/:id/recover', (req, res) => {
       return sendError(res, 404, 'Recording belum punya chunk yang bisa dipulihkan.')
     }
 
-    return sendOk(res, recovered)
+    await waitForRecordingWatermark(recovered.id)
+    return sendOk(res, getRecordingById(recovered.id) ?? recovered)
   } catch (error) {
     return sendError(res, 400, error instanceof Error ? error.message : 'Gagal recovery recording.')
   }

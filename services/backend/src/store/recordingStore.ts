@@ -11,6 +11,7 @@ import {
 } from './operatorStore'
 import {
   isMp4Recording as isVideoMp4Recording,
+  runFfmpegImageWatermarkToFile as runImageFfmpegWatermarkToFile,
   runFfmpegMp4TranscodeToFile as runVideoFfmpegMp4TranscodeToFile,
   runFfmpegWatermarkToFile as runVideoFfmpegWatermarkToFile,
 } from '../video/watermark'
@@ -109,7 +110,59 @@ type RecordingDraftInput = {
 
 const JSON_STATE_KEY = 'current'
 const MAX_SCAN_LOGS = 500
+const WATERMARK_COMPLETED_MARKER = 'Watermark selesai.'
 let watermarkQueue = Promise.resolve()
+const recordingWatermarkJobs = new Map<string, Promise<void>>()
+
+function hasRecordingWatermark(recording: Pick<RecordingRow, 'note'>) {
+  const note = recording.note?.toLowerCase() ?? ''
+  return note.includes(WATERMARK_COMPLETED_MARKER.toLowerCase()) ||
+    note.includes('video sudah diberi watermark.') ||
+    note.includes('foto sudah diberi watermark.')
+}
+
+function markRecordingWatermarked(recordingId: string, fileSizeBytes: number, label: string) {
+  const watermarkNote = `${label} ${WATERMARK_COMPLETED_MARKER}`
+  db().prepare(
+    `UPDATE recordings
+     SET file_size_bytes = ?,
+         note = CASE
+           WHEN note IS NULL OR TRIM(note) = '' THEN ?
+           WHEN instr(note, ?) > 0 THEN note
+           ELSE note || ' · ' || ?
+         END,
+         updated_at = ?
+     WHERE id = ?`,
+  ).run(fileSizeBytes, watermarkNote, WATERMARK_COMPLETED_MARKER, watermarkNote, nowIso(), recordingId)
+  broadcastBackendEvent('recordings-updated', { recordingId, action: 'watermarked' })
+}
+
+function enqueueRecordingWatermark(recordingId: string, processWatermark: () => Promise<void>) {
+  const existingJob = recordingWatermarkJobs.get(recordingId)
+  if (existingJob) {
+    return existingJob
+  }
+
+  const job = watermarkQueue.then(processWatermark)
+  recordingWatermarkJobs.set(recordingId, job)
+  while (recordingWatermarkJobs.size > 256) {
+    const oldestId = recordingWatermarkJobs.keys().next().value
+    if (!oldestId || oldestId === recordingId) break
+    recordingWatermarkJobs.delete(oldestId)
+  }
+
+  watermarkQueue = job.catch((error) => {
+    const message = error instanceof Error ? error.message : 'Gagal memberi watermark pada file.'
+    markRecordingError(recordingId, `Watermark gagal: ${message}`)
+    reportLastError(`Gagal memberi watermark pada recording ${recordingId}: ${message}`)
+  })
+
+  return job
+}
+
+export function waitForRecordingWatermark(recordingId: string): Promise<void> {
+  return recordingWatermarkJobs.get(recordingId) ?? Promise.resolve()
+}
 
 function nowIso() {
   return new Date().toISOString()
@@ -885,7 +938,7 @@ function appendBufferToPendingRecording(recordingId: string, buffer: Buffer) {
 
 async function runFfmpegMp4Transcode(recording: RecordingRow, inputPath: string) {
   if (!fs.existsSync(inputPath)) {
-    return
+    throw new Error('File video recording tidak ditemukan untuk diberi watermark.')
   }
 
   const outputPath = `${inputPath}.whatsapp.mp4`
@@ -894,23 +947,16 @@ async function runFfmpegMp4Transcode(recording: RecordingRow, inputPath: string)
   fs.copyFileSync(outputPath, inputPath)
   fs.rmSync(outputPath, { force: true })
   const fileStats = fs.statSync(inputPath)
-  db()
-    .prepare(`UPDATE recordings SET file_size_bytes = ?, note = COALESCE(note, ?), updated_at = ? WHERE id = ?`)
-    .run(fileStats.size, 'Video MP4 sudah dikonversi untuk WhatsApp.', nowIso(), recording.id)
-  broadcastBackendEvent('recordings-updated', { recordingId: recording.id, action: 'mp4-transcoded', resiNumber: recording.resi_number })
+  markRecordingWatermarked(recording.id, fileStats.size, 'Video MP4 diberi watermark.')
 }
 
 async function runFfmpegWatermark(recording: RecordingRow, inputPath: string) {
-  if (process.env.PAKTI_DISABLE_VIDEO_WATERMARK === '1') {
-    return
-  }
-
   if (isVideoMp4Recording(recording)) {
     return
   }
 
   if (!fs.existsSync(inputPath)) {
-    return
+    throw new Error('File video recording tidak ditemukan untuk diberi watermark.')
   }
 
   const outputPath = `${inputPath}.watermarked.webm`
@@ -919,22 +965,41 @@ async function runFfmpegWatermark(recording: RecordingRow, inputPath: string) {
   fs.copyFileSync(outputPath, inputPath)
   fs.rmSync(outputPath, { force: true })
   const fileStats = fs.statSync(inputPath)
-  db()
-    .prepare(`UPDATE recordings SET file_size_bytes = ?, note = COALESCE(note, ?), updated_at = ? WHERE id = ?`)
-    .run(fileStats.size, 'Video sudah diberi watermark.', nowIso(), recording.id)
-  broadcastBackendEvent('recordings-updated', { recordingId: recording.id, action: 'watermarked', resiNumber: recording.resi_number })
+  markRecordingWatermarked(recording.id, fileStats.size, 'Video diberi watermark.')
 }
 
 function scheduleRecordingWatermark(recording: RecordingRow | null) {
   if (!recording || recording.status !== 'completed') {
     return
   }
-  if (recording.media_type === 'photo') {
-    scheduleAutoQueueShopeeProof(recording)
+  const completedRecording = recording
+
+  if (completedRecording.media_type === 'photo') {
+    if (!hasRecordingWatermark(completedRecording)) {
+      const inputPath = getUploadedFilePath(completedRecording)
+      const outputExtension = path.extname(inputPath) || '.jpg'
+      const outputPath = `${inputPath}.watermarked${outputExtension}`
+      enqueueRecordingWatermark(completedRecording.id, async () => {
+        if (!fs.existsSync(inputPath)) {
+          throw new Error('File foto recording tidak ditemukan untuk diberi watermark.')
+        }
+
+        try {
+          await runImageFfmpegWatermarkToFile(completedRecording, inputPath, outputPath)
+          fs.copyFileSync(outputPath, inputPath)
+          const fileStats = fs.statSync(inputPath)
+          markRecordingWatermarked(completedRecording.id, fileStats.size, 'Foto diberi watermark.')
+        } finally {
+          if (fs.existsSync(outputPath)) {
+            fs.rmSync(outputPath, { force: true })
+          }
+        }
+      })
+    }
+
+    scheduleAutoQueueShopeeProof(completedRecording)
     return
   }
-
-  const completedRecording = recording
 
   async function prepareShareFile() {
     try {
@@ -946,45 +1011,34 @@ function scheduleRecordingWatermark(recording: RecordingRow | null) {
     }
   }
 
-  if (isVideoMp4Recording(completedRecording)) {
-    const inputPath = getUploadedFilePath(completedRecording)
-    watermarkQueue = watermarkQueue.then(async () => {
-      let transcodeError: unknown = null
+  const inputPath = getUploadedFilePath(completedRecording)
+  if (!hasRecordingWatermark(completedRecording)) {
+    enqueueRecordingWatermark(completedRecording.id, async () => {
       try {
-        await runFfmpegMp4Transcode(completedRecording, inputPath)
-      } catch (error) {
-        transcodeError = error
-        if (fs.existsSync(`${inputPath}.whatsapp.mp4`)) {
-          fs.rmSync(`${inputPath}.whatsapp.mp4`, { force: true })
+        if (isVideoMp4Recording(completedRecording)) {
+          await runFfmpegMp4Transcode(completedRecording, inputPath)
+        } else {
+          await runFfmpegWatermark(completedRecording, inputPath)
         }
-      }
-
-      const sharePrepared = await prepareShareFile()
-      if (!sharePrepared && transcodeError) {
-        reportLastError(transcodeError instanceof Error ? transcodeError.message : 'Gagal mengonversi MP4 recording.')
+      } catch (error) {
+        const outputPath = isVideoMp4Recording(completedRecording)
+          ? `${inputPath}.whatsapp.mp4`
+          : `${inputPath}.watermarked.webm`
+        if (fs.existsSync(outputPath)) {
+          fs.rmSync(outputPath, { force: true })
+        }
+        throw error
       }
     })
-    scheduleAutoQueueShopeeProof(completedRecording)
-    return
   }
 
-  const inputPath = getUploadedFilePath(completedRecording)
-  watermarkQueue = watermarkQueue.then(async () => {
-    let watermarkError: unknown = null
-    try {
-      await runFfmpegWatermark(completedRecording, inputPath)
-    } catch (error) {
-      watermarkError = error
-      if (fs.existsSync(`${inputPath}.watermarked.webm`)) {
-        fs.rmSync(`${inputPath}.watermarked.webm`, { force: true })
-      }
-    }
-
-    const sharePrepared = await prepareShareFile()
-    if (!sharePrepared && watermarkError) {
-      reportLastError(watermarkError instanceof Error ? watermarkError.message : 'Gagal memberi watermark video.')
-    }
-  })
+  watermarkQueue = watermarkQueue
+    .then(async () => {
+      await prepareShareFile()
+    })
+    .catch((error) => {
+      reportLastError(error instanceof Error ? error.message : 'Gagal menyiapkan file share recording.')
+    })
 
   scheduleAutoQueueShopeeProof(completedRecording)
 }

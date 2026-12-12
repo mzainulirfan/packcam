@@ -110,3 +110,19 @@ export async function runFfmpegWatermarkToFile(recording: VideoProcessingRecordi
     await runFfmpeg(buildArgs(buildDrawTextFilter(recording, 'top-left')))
   }
 }
+
+export async function runFfmpegImageWatermarkToFile(recording: VideoProcessingRecording, inputPath: string, outputPath: string) {
+  const buildArgs = (filter: string) => [
+    '-y', '-i', inputPath, '-vf', filter, '-frames:v', '1', '-q:v', '2', '-update', '1', outputPath,
+  ]
+
+  try {
+    await runFfmpeg(buildArgs(buildDrawTextFilter(recording, 'top-center')))
+  } catch {
+    if (fs.existsSync(outputPath)) {
+      fs.rmSync(outputPath, { force: true })
+    }
+
+    await runFfmpeg(buildArgs(buildDrawTextFilter(recording, 'top-left')))
+  }
+}
