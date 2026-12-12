@@ -162,6 +162,52 @@ function readBuyerUsername(root, fullText) {
   return null
 }
 
+const SHOPEE_UNPROCESSED_STATUS_PATTERN = /\b(?:perlu diproses|belum diproses|menunggu diproses|to process|unprocessed)\b/i
+const SHOPEE_PROCESSED_STATUS_PATTERN = /\b(?:telah diproses|sudah diproses|diproses|dikemas|siap dikirim|perlu dikirim|menunggu (?:pickup|penjemputan)|ready to ship|processed|shipped)\b/i
+const SHOPEE_INSTANT_SHIPPING_PATTERN = /\binstan(?:t)?\b/i
+
+function isShopeeOrderStatusText(value) {
+  return SHOPEE_UNPROCESSED_STATUS_PATTERN.test(value) || SHOPEE_PROCESSED_STATUS_PATTERN.test(value)
+}
+
+function readShopeeOrderStatus(root) {
+  const statusElements = [...root.querySelectorAll('[class*="status" i], [data-testid*="status" i], [aria-label*="status" i]')]
+  const statusCandidates = [
+    ...statusElements.map((element) => textOf(element) || element.getAttribute('aria-label') || ''),
+    ...textLinesOf(root),
+  ]
+
+  return statusCandidates
+    .map((value) => value.replace(/\s+/g, ' ').trim())
+    .find((value) => value.length <= 120 && isShopeeOrderStatusText(value)) || null
+}
+
+function isShopeeOrderAlreadyProcessed(order, pageInfo) {
+  if (pageInfo?.type !== 'toship') return false
+  if (pageInfo.source === 'processed') return true
+
+  const statusText = [order.orderStatus, order.rawPayload?.statusText].filter(Boolean).join(' ')
+  if (SHOPEE_UNPROCESSED_STATUS_PATTERN.test(statusText)) return false
+  if (SHOPEE_PROCESSED_STATUS_PATTERN.test(statusText)) return true
+  if (order.trackingNumber) return true
+
+  const orderText = typeof order.rawPayload?.fullText === 'string' ? order.rawPayload.fullText : ''
+  const hasProcessedAction = /(?:lihat rincian pengiriman|cetak label|print label|shipment arranged)/i.test(orderText)
+  const hasPendingAction = /(?:atur pengiriman|buat no\.?\s*resi|proses pesanan|proses order)/i.test(orderText)
+  return hasProcessedAction && !hasPendingAction
+}
+
+function isShopeeInstantOrder(order) {
+  const shippingChannel = String(order.shippingChannel || '').replace(/\s+/g, ' ').trim()
+  if (shippingChannel.length <= 100 && SHOPEE_INSTANT_SHIPPING_PATTERN.test(shippingChannel)) return true
+
+  const orderText = typeof order.rawPayload?.fullText === 'string' ? order.rawPayload.fullText : ''
+  return (
+    /(?:jasa kirim|kurir|ekspedisi|pengiriman|shipping|logistik)[^|]{0,80}\binstan(?:t)?\b/i.test(orderText) ||
+    /(?:SPX|Shopee\s+Xpress|GoSend|Grab\s*Express)[^|]{0,40}\binstan(?:t)?\b/i.test(orderText)
+  )
+}
+
 function uniqueItems(items) {
   const seen = new Set()
   return items.filter((item) => {
@@ -337,6 +383,7 @@ function extractOrderFromRoot(root) {
   }
 
   const items = extractItems(root)
+  const statusText = readShopeeOrderStatus(root)
   const shippingChannel =
     textOf(root.querySelector('.fulfilment-channel-name, [class*="shipping" i][class*="channel" i], [class*="logistic" i], [data-testid*="shipping" i]')) ||
     findLabelValue(root, ['jasa kirim', 'kurir', 'shipping', 'logistics', 'ekspedisi']) ||
@@ -349,8 +396,8 @@ function extractOrderFromRoot(root) {
     trackingNumber,
     buyerUsername: readBuyerUsername(root, fullText),
     shippingChannel,
-    orderStatus: firstMatch(fullText, [/(?:status)\s*[:\-]\s*([A-Za-z ]{3,30})/i]) || null,
-    rawPayload: { fullText: fullText.slice(0, 4000), orderSnText: orderSnText.slice(0, 200) },
+    orderStatus: statusText || firstMatch(fullText, [/(?:status)\s*[:\-]\s*([A-Za-z ]{3,30})/i]) || null,
+    rawPayload: { fullText: fullText.slice(0, 4000), orderSnText: orderSnText.slice(0, 200), statusText },
     items,
   }
 }
@@ -413,6 +460,29 @@ async function extractOrdersWithLightScroll() {
   return mergeOrdersByNumber([first, second])
 }
 
+function buildShopeeOrderSyncSignature(orders) {
+  const normalizedOrders = orders
+    .map((order) => ({
+      orderNumber: order.orderNumber || '',
+      trackingNumber: order.trackingNumber || '',
+      buyerUsername: order.buyerUsername || '',
+      shippingChannel: order.shippingChannel || '',
+      orderStatus: order.orderStatus || '',
+      items: (order.items || [])
+        .map((item) => [
+          item.sku || '',
+          item.productName || '',
+          item.variationName || '',
+          Number(item.quantity) || 1,
+          item.imageUrl || '',
+        ])
+        .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
+    }))
+    .sort((left, right) => left.orderNumber.localeCompare(right.orderNumber))
+
+  return JSON.stringify(normalizedOrders)
+}
+
 function isShopeeSellerHostname(hostname) {
   return hostname === 'seller.shopee.co.id' || hostname === 'seller.shopee.com'
 }
@@ -421,13 +491,9 @@ function isShopeeShippingOrderPage() {
   return isShopeeOrderPage('shipping')
 }
 
-function isShopeeProcessedToShipOrderPage() {
-  const info = getShopeeOrderPageInfo()
-  return info?.type === 'toship' && info.source === 'processed'
-}
-
 function isSupportedShopeeOrderAutomationPage() {
-  return isShopeeProcessedToShipOrderPage() || isShopeeShippingOrderPage()
+  const pageInfo = getShopeeOrderPageInfo()
+  return pageInfo?.type === 'toship' || pageInfo?.type === 'shipping'
 }
 
 function getShopeeOrderPageInfo() {
@@ -497,6 +563,16 @@ async function requestPaktiApi(path, config, init = {}) {
   return payload.data
 }
 
+function updatePaktiOrderSyncBadge(state) {
+  try {
+    void chrome.runtime
+      .sendMessage({ type: 'PAKTI_ORDER_SYNC_BADGE', state })
+      .catch(() => undefined)
+  } catch {
+    // Abaikan jika extension sedang di-reload saat tab Shopee masih terbuka.
+  }
+}
+
 async function prepareVisibleShippingChats() {
   if (!isShopeeShippingOrderPage()) return
 
@@ -522,10 +598,16 @@ async function prepareVisibleShippingChats() {
   console.info('[Pakti] shipping chat queue prepared', result)
 }
 
-async function syncVisibleShopeeOrdersAndMaybePrepareShipping() {
+async function syncVisibleShopeeOrdersAndMaybePrepareShipping({ includeNextViewport = true } = {}) {
   if (!isSupportedShopeeOrderAutomationPage()) return null
 
-  const orders = await extractOrdersWithLightScroll()
+  const orders = includeNextViewport ? await extractOrdersWithLightScroll() : extractOrders()
+  const pageInfo = getShopeeOrderPageInfo()
+  const pageType = pageInfo?.type || 'unknown'
+  const pageSource = pageInfo?.source || ''
+  const ordersToImport = orders.filter(
+    (order) => isShopeeOrderAlreadyProcessed(order, pageInfo) || isShopeeInstantOrder(order),
+  )
   const orderInputs = orders
     .filter((order) => order.orderNumber)
     .map((order) => ({
@@ -535,32 +617,52 @@ async function syncVisibleShopeeOrdersAndMaybePrepareShipping() {
     }))
   if (orderInputs.length === 0) return { imported: null, shipping: null, visibleOrderCount: 0 }
 
-  const pageInfo = getShopeeOrderPageInfo()
-  const pageType = pageInfo?.type || 'unknown'
-  const pageSource = pageInfo?.source || ''
-  const signature = orderInputs.map((o) => [o.orderNumber, o.trackingNumber || '', o.buyerUsername || ''].join(':')).join('|')
+  const shouldImportOrders = pageType === 'toship' && ordersToImport.length > 0
+  const shouldPrepareShipping = pageType === 'shipping'
+  if (!shouldImportOrders && !shouldPrepareShipping) {
+    return { imported: null, shipping: null, visibleOrderCount: orderInputs.length, processedOrderCount: 0 }
+  }
+
+  const signature = buildShopeeOrderSyncSignature(pageType === 'toship' ? ordersToImport : orders)
   const signatureKey = `pakti:lastOrderScan:${pageType}:${pageSource}`
   if (sessionStorage.getItem(signatureKey) === signature) return null
 
-  const config = await readExtensionConfig()
-  let imported = null
-  if (isShopeeProcessedToShipOrderPage()) {
-    imported = await requestPaktiApi('/api/import/shopee/orders', config, {
-      method: 'POST',
-      body: JSON.stringify({ orders }),
+  const shouldShowBadge = shouldImportOrders || shouldPrepareShipping
+  if (shouldShowBadge) updatePaktiOrderSyncBadge('syncing')
+
+  try {
+    const config = await readExtensionConfig()
+    let imported = null
+    if (shouldImportOrders) {
+      imported = await requestPaktiApi('/api/import/shopee/orders', config, {
+        method: 'POST',
+        body: JSON.stringify({ orders: ordersToImport }),
+      })
+    }
+    let shipping = null
+    if (shouldPrepareShipping) {
+      shipping = await requestPaktiApi('/api/shopee/shipping-chat/prepare', config, {
+        method: 'POST',
+        body: JSON.stringify({ orders: orderInputs }),
+      })
+      sessionStorage.setItem('pakti:lastShippingScan', signature)
+    }
+    sessionStorage.setItem(signatureKey, signature)
+    if (shouldShowBadge) updatePaktiOrderSyncBadge('success')
+    console.info('[Pakti] Shopee automation finished', {
+      pageType,
+      pageSource,
+      visibleOrderCount: orderInputs.length,
+      importedOrderCount: ordersToImport.length,
+      instantOrderCount: ordersToImport.filter(isShopeeInstantOrder).length,
+      imported,
+      shipping,
     })
+    return { imported, shipping, visibleOrderCount: orderInputs.length }
+  } catch (error) {
+    if (shouldShowBadge) updatePaktiOrderSyncBadge('error')
+    throw error
   }
-  let shipping = null
-  if (pageType === 'shipping') {
-    shipping = await requestPaktiApi('/api/shopee/shipping-chat/prepare', config, {
-      method: 'POST',
-      body: JSON.stringify({ orders: orderInputs }),
-    })
-    sessionStorage.setItem('pakti:lastShippingScan', signature)
-  }
-  sessionStorage.setItem(signatureKey, signature)
-  console.info('[Pakti] Shopee automation finished', { pageType, pageSource, visibleOrderCount: orderInputs.length, imported, shipping })
-  return { imported, shipping, visibleOrderCount: orderInputs.length }
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -647,7 +749,6 @@ function clickSendButton(composer) {
   const shopeeSendButton = root.querySelector('.XsR3zIeGOc') || root.querySelector('.kgP1yPCqxR')?.closest('.XsR3zIeGOc, button, [role="button"], div')
   if (isSafeClickableButton(shopeeSendButton)) {
     shopeeSendButton.click()
-    shopeeSendButton.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     return true
   }
 
@@ -667,7 +768,6 @@ function clickSendButton(composer) {
   const sendBtn = labeledButton || (isSafeClickableButton(iconButton) ? iconButton : null)
   if (sendBtn) {
     sendBtn.click()
-    sendBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     return true
   }
   return false
@@ -684,6 +784,7 @@ function buildShippingInfoMessage(job) {
 function isSafeClickableButton(element) {
   if (!(element instanceof HTMLElement) || element.offsetParent === null) return false
   if (element.matches('input[type="checkbox"], input[type="radio"]')) return false
+  if (element.matches(':disabled') || element.getAttribute('aria-disabled') === 'true') return false
   if (element.getAttribute('aria-checked') !== null) return false
   return true
 }
@@ -1109,6 +1210,28 @@ function getJobAttachments(job) {
     : []
 }
 
+const CHAT_MESSAGE_SENT_STORAGE_PREFIX = 'pakti:shopee-chat-message-sent:'
+
+function hasLocalChatMessageSent(jobId) {
+  if (!jobId) return false
+  try {
+    return localStorage.getItem(`${CHAT_MESSAGE_SENT_STORAGE_PREFIX}${jobId}`) === '1'
+  } catch {
+    return false
+  }
+}
+
+function setLocalChatMessageSent(jobId, sent) {
+  if (!jobId) return
+  try {
+    const key = `${CHAT_MESSAGE_SENT_STORAGE_PREFIX}${jobId}`
+    if (sent) localStorage.setItem(key, '1')
+    else localStorage.removeItem(key)
+  } catch {
+    // Backend status remains the durable source; local storage is a retry fallback.
+  }
+}
+
 function inferAttachmentName(attachment, fallbackName) {
   if (attachment.fileName) return attachment.fileName
   const fromPath = String(attachment.filePath || attachment.fileUrl || '').split('?')[0].split('/').pop()
@@ -1150,12 +1273,218 @@ function fileKind(file) {
   return 'file'
 }
 
+function validateChatAttachments(files) {
+  const maxVideoBytes = 25 * 1024 * 1024
+  for (const file of files) {
+    if (!file.size) {
+      throw new Error(`File ${file.name || 'lampiran'} kosong dan tidak bisa dikirim.`)
+    }
+    if (fileKind(file) === 'video' && file.size > maxVideoBytes) {
+      throw new Error(`Video ${file.name} berukuran lebih dari 25 MB. Proses ulang video agar memenuhi batas kirim Shopee.`)
+    }
+  }
+}
+
 function fileInputAccepts(input, kind) {
   const accept = String(input.getAttribute('accept') || '').toLowerCase()
   if (!accept) return true
   if (kind === 'video') return accept.includes('video') || accept.includes('.mp4') || accept.includes('.webm') || accept.includes('.mov')
   if (kind === 'image') return accept.includes('image') || accept.includes('.jpg') || accept.includes('.jpeg') || accept.includes('.png') || accept.includes('.webp')
   return true
+}
+
+function getComposerAttachmentScopes(composer) {
+  const scopes = []
+  let current = findComposerRoot(composer) || composer?.parentElement
+  for (let depth = 0; current instanceof HTMLElement && depth < 4; depth += 1, current = current.parentElement) {
+    scopes.push(current)
+    if (current.classList.contains('yKlwrqauc8')) break
+  }
+  return [...new Set(scopes)]
+}
+
+function isNearComposer(element, composer) {
+  if (!(element instanceof HTMLElement) || element.offsetParent === null) return false
+  const elementRect = element.getBoundingClientRect()
+  const composerRect = composer.getBoundingClientRect()
+  return (
+    elementRect.width >= 8 &&
+    elementRect.height >= 8 &&
+    elementRect.bottom >= composerRect.top - 420 &&
+    elementRect.top <= composerRect.bottom + 100 &&
+    elementRect.right >= composerRect.left - 40 &&
+    elementRect.left <= composerRect.right + 120
+  )
+}
+
+function searchableFileName(value) {
+  return String(value || '').toLowerCase().replace(/\.[a-z0-9]{1,8}$/i, '').replace(/[^a-z0-9]/g, '')
+}
+
+function getComposerAttachmentEvidenceCount(composer, files) {
+  const scopes = getComposerAttachmentScopes(composer)
+  const mediaNodes = new Set()
+  const attachmentCards = new Set()
+  const attachmentLabels = []
+
+  for (const scope of scopes) {
+    for (const element of scope.querySelectorAll('img, video, canvas')) {
+      if (!isNearComposer(element, composer)) continue
+      const rect = element.getBoundingClientRect()
+      if (rect.width < 32 || rect.height < 24) continue
+      mediaNodes.add(element)
+    }
+
+    for (const element of scope.querySelectorAll(
+      '[title], [aria-label], [data-testid], [class*="attachment" i], [class*="upload" i], [class*="file" i], [class*="preview" i]',
+    )) {
+      if (!isNearComposer(element, composer) || element.matches('button, input, textarea')) continue
+      const label = [
+        element.innerText || element.textContent || '',
+        element.getAttribute('title') || '',
+        element.getAttribute('aria-label') || '',
+        element.getAttribute('data-testid') || '',
+      ].join(' ')
+      attachmentLabels.push(searchableFileName(label))
+    }
+
+    for (const element of scope.querySelectorAll(
+      '[data-testid*="attachment-item" i], [data-testid*="upload-item" i], [data-testid*="preview-item" i], [class*="attachment-item" i], [class*="upload-item" i], [class*="file-item" i], [class*="preview-item" i]',
+    )) {
+      if (isNearComposer(element, composer)) attachmentCards.add(element)
+    }
+  }
+
+  const namedCount = files.filter((file) => {
+    const fileToken = searchableFileName(file.name)
+    return fileToken.length >= 6 && attachmentLabels.some((label) => label.includes(fileToken))
+  }).length
+  return Math.max(namedCount, mediaNodes.size, attachmentCards.size)
+}
+
+function getShopeeAttachmentError(composer) {
+  const errorPattern = /(?:upload|unggah|lampiran|file).{0,60}(?:failed|error|gagal|ditolak|terlalu besar|too large|unsupported|tidak didukung|rejected|tidak bisa)|(?:failed|error|gagal|ditolak).{0,60}(?:upload|unggah|lampiran|file)/i
+  for (const scope of getComposerAttachmentScopes(composer)) {
+    for (const element of scope.querySelectorAll('[role="alert"], [class*="error" i], [data-testid*="error" i]')) {
+      if (!isNearComposer(element, composer)) continue
+      const message = (element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim()
+      if (message && errorPattern.test(message)) return message.slice(0, 240)
+    }
+  }
+  return null
+}
+
+function isShopeeAttachmentUploadBusy(composer) {
+  const selectors = [
+    'progress',
+    '[role="progressbar"]',
+    '[aria-busy="true"]',
+    '[class*="uploading" i]',
+    '[class*="upload-progress" i]',
+    '[class*="progress-bar" i]',
+    '[class*="loading" i]',
+  ].join(', ')
+
+  for (const scope of getComposerAttachmentScopes(composer)) {
+    for (const element of scope.querySelectorAll(selectors)) {
+      if (!isNearComposer(element, composer)) continue
+      const rawProgress = element.getAttribute('aria-valuenow') || element.getAttribute('value') || element.value
+      const progress = Number(rawProgress)
+      const rawMax = element.getAttribute('aria-valuemax') || element.getAttribute('max') || (element instanceof HTMLProgressElement ? String(element.max) : '100')
+      const max = Number(rawMax)
+      if (Number.isFinite(progress) && Number.isFinite(max) && max > 0 && progress >= max) continue
+      return true
+    }
+  }
+
+  return false
+}
+
+function getConversationMediaEvidence(composer) {
+  const composerRect = composer.getBoundingClientRect()
+  const composerRoot = findComposerRoot(composer)
+  const media = []
+  const seen = new Set()
+  const candidates = document.querySelectorAll(
+    'img, video, a[href$=".mp4" i], a[href$=".mov" i], a[href$=".webm" i], [style*="background-image" i]',
+  )
+
+  for (const element of candidates) {
+    if (!(element instanceof HTMLElement) || element.offsetParent === null || composerRoot?.contains(element)) continue
+    const rect = element.getBoundingClientRect()
+    if (
+      rect.width < 40 ||
+      rect.height < 30 ||
+      rect.bottom > composerRect.top - 4 ||
+      rect.left < composerRect.left - 80 ||
+      rect.right > composerRect.right + 100
+    ) continue
+
+    let ancestor = element
+    let isAvatar = false
+    for (let depth = 0; ancestor instanceof HTMLElement && depth < 4; depth += 1, ancestor = ancestor.parentElement) {
+      const identity = `${ancestor.className || ''} ${ancestor.getAttribute('data-testid') || ''} ${ancestor.getAttribute('aria-label') || ''}`
+      if (/(^|[\s_-])(?:avatar|profile|emoji|sticker)(?:[\s_-]|$)/i.test(identity)) {
+        isAvatar = true
+        break
+      }
+    }
+    if (isAvatar) continue
+
+    const source = element instanceof HTMLImageElement
+      ? element.currentSrc || element.src || element.getAttribute('src') || ''
+      : element instanceof HTMLVideoElement
+        ? element.currentSrc || element.poster || element.getAttribute('src') || ''
+        : element instanceof HTMLAnchorElement
+          ? element.href
+          : element.getAttribute('style') || ''
+    const alt = element.getAttribute('alt') || element.getAttribute('title') || ''
+    const identity = `${element.tagName}:${source || alt || element.className || rect.width + 'x' + rect.height}`
+    if (!source && !alt && !/(video|image|media|attachment)/i.test(String(element.className || ''))) continue
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    media.push(identity)
+  }
+
+  return media
+}
+
+async function waitForShopeeAttachmentReady(composer, files, previousEvidenceCount) {
+  const totalBytes = files.reduce((sum, file) => sum + (Number(file.size) || 0), 0)
+  const timeoutMs = Math.min(120000, Math.max(30000, Math.ceil(totalBytes / (1024 * 1024)) * 1200))
+  let stableReadyChecks = 0
+  const ready = await waitForCondition(() => {
+    const uploadError = getShopeeAttachmentError(composer)
+    if (uploadError) return { error: uploadError }
+
+    const evidenceCount = getComposerAttachmentEvidenceCount(composer, files)
+    if (evidenceCount >= previousEvidenceCount + files.length && !isShopeeAttachmentUploadBusy(composer)) {
+      stableReadyChecks += 1
+      return stableReadyChecks >= 4 ? { evidenceCount } : null
+    }
+
+    stableReadyChecks = 0
+    return null
+  }, timeoutMs, 500)
+
+  if (ready?.error) {
+    throw new Error(`Shopee menolak lampiran: ${ready.error}`)
+  }
+  if (!ready) {
+    throw new Error('Preview atau status unggah lampiran Shopee belum terkonfirmasi. Pesan ditahan agar tidak terkirim tanpa foto/video.')
+  }
+}
+
+async function waitForConversationMedia(composer, files, previousMedia) {
+  const baseline = new Set(previousMedia)
+  const sentMedia = await waitForCondition(() => {
+    const added = getConversationMediaEvidence(composer).filter((item) => !baseline.has(item))
+    return added.length >= files.length ? added : null
+  }, 45000, 500)
+
+  if (!sentMedia) {
+    throw new Error(`Teks chat sudah terkirim, tetapi Shopee belum menampilkan ${files.length === 1 ? 'lampiran' : 'semua lampiran'} di percakapan. Job ditahan untuk kirim ulang media saja.`)
+  }
 }
 
 function isSpecificFileInput(input, kind) {
@@ -1195,12 +1524,13 @@ async function ensureFileInputsReady() {
   return inputs || []
 }
 
-async function attachFilesToShopee(files, kind) {
+async function attachFilesToShopee(files, kind, composer) {
   const fileInput = findFileInput(kind)
   if (!fileInput) {
     throw new Error(`Input file Shopee untuk ${kind === 'video' ? 'video' : kind === 'image' ? 'foto' : 'file'} tidak ditemukan.`)
   }
 
+  const previousEvidenceCount = getComposerAttachmentEvidenceCount(composer, files)
   const dt = new DataTransfer()
   files.forEach((file) => dt.items.add(file))
   fileInput.files = dt.files
@@ -1216,7 +1546,17 @@ async function attachFilesToShopee(files, kind) {
     throw new Error(`File Shopee untuk ${kind === 'video' ? 'video' : kind === 'image' ? 'foto' : 'lampiran'} belum terpasang ke input file.`)
   }
 
-  await new Promise((r) => setTimeout(r, 1200))
+  await waitForShopeeAttachmentReady(composer, files, previousEvidenceCount)
+}
+
+async function sendAttachmentsOnly(composer, files, mediaBeforeSend) {
+  if (getComposerText(composer)) {
+    throw new Error('Composer masih berisi teks; media tidak dikirim ulang agar pesan tidak terkirim ganda.')
+  }
+  if (!clickSendButton(composer)) {
+    throw new Error('Tombol kirim lampiran Shopee tidak ditemukan atau belum aktif.')
+  }
+  await waitForConversationMedia(composer, files, mediaBeforeSend)
 }
 
 async function fillWebchatSearchAndAttach(job) {
@@ -1234,14 +1574,16 @@ async function fillWebchatSearchAndAttach(job) {
   const composer = await openConversationFromSearch(job.buyerUsername, input)
   if (!composer) throw new Error(`Percakapan Shopee untuk ${job.buyerUsername} tidak ditemukan atau chatbox belum terbuka.`)
   const attachments = getJobAttachments(job)
+  const messageAlreadySent = Boolean(job.messageSentAt) || hasLocalChatMessageSent(job.id)
+  const files = []
   if (attachments.length > 0) {
     try {
       const stored = await new Promise((resolve) => chrome.storage.sync.get({ apiKey: '' }, resolve))
       const headers = stored.apiKey ? { 'X-Pakti-Extension-Key': stored.apiKey } : undefined
-      const files = []
       for (let index = 0; index < attachments.length; index += 1) {
         files.push(await downloadJobAttachment(attachments[index], index, headers))
       }
+      validateChatAttachments(files)
       await ensureFileInputsReady()
       const videoFiles = files.filter((file) => fileKind(file) === 'video')
       const imageFiles = files.filter((file) => fileKind(file) === 'image')
@@ -1250,21 +1592,37 @@ async function fillWebchatSearchAndAttach(job) {
       const hasImageSpecificInput = Boolean([...document.querySelectorAll('input[type="file"]')].find((input) => isSpecificFileInput(input, 'image')))
 
       if (videoFiles.length > 0 && imageFiles.length > 0 && (hasVideoSpecificInput || hasImageSpecificInput)) {
-        await attachFilesToShopee(videoFiles, 'video')
-        await attachFilesToShopee(imageFiles, 'image')
-        if (otherFiles.length > 0) await attachFilesToShopee(otherFiles, 'file')
+        await attachFilesToShopee(videoFiles, 'video', composer)
+        await attachFilesToShopee(imageFiles, 'image', composer)
+        if (otherFiles.length > 0) await attachFilesToShopee(otherFiles, 'file', composer)
       } else {
-        await attachFilesToShopee(files, videoFiles.length > 0 ? 'video' : imageFiles.length > 0 ? 'image' : 'file')
+        await attachFilesToShopee(files, videoFiles.length > 0 ? 'video' : imageFiles.length > 0 ? 'image' : 'file', composer)
       }
     } catch (e) {
       throw new Error(e instanceof Error ? e.message : 'File Shopee gagal dipasang.')
     }
   }
+  if (messageAlreadySent) {
+    if (files.length === 0) throw new Error('Pesan sebelumnya sudah terkirim, tetapi job tidak memiliki lampiran untuk dikirim ulang.')
+    const mediaBeforeSend = getConversationMediaEvidence(composer)
+    await sendAttachmentsOnly(composer, files, mediaBeforeSend)
+    return true
+  }
+
   if (!job.message) {
     throw new Error('Pesan Shopee kosong, chat tidak dikirim.')
   }
 
-  return await sendComposerMessage(job.message)
+  const mediaBeforeSend = files.length > 0 ? getConversationMediaEvidence(composer) : []
+  const sent = await sendComposerMessage(job.message)
+  if (!sent) return false
+
+  if (files.length > 0) {
+    if (typeof job.onMessageSent === 'function') await job.onMessageSent()
+    await waitForConversationMedia(composer, files, mediaBeforeSend)
+  }
+
+  return true
 }
 
 // Kirim chat otomatis hanya dari tab Shopee Webchat, bukan sidebar/minichat Seller Center.
@@ -1391,6 +1749,7 @@ async function fillWebchatSearchAndAttach(job) {
     if (autoRunBusy) return
     autoRunBusy = true
     let activeAutoJob = null
+    let autoMessageSent = false
     try {
       const stored = await readExtensionConfig()
       await autoPrepareReadyVideoChats(stored)
@@ -1416,16 +1775,26 @@ async function fillWebchatSearchAndAttach(job) {
       const job = chatJob
       if (!job || job.id === lastAutoJobId) return
       const input = findSearchInput()
-      // Hanya skip jika input sedang di-focus (user sedang mengetik manual)
-      if (input?.value?.trim() && document.activeElement === input) {
-        const isStaleAutoSearch = input.value.trim().toLowerCase() === job.buyerUsername?.trim().toLowerCase()
-        if (!isStaleAutoSearch) return
+      // Tunggu halaman Webchat siap tanpa menghabiskan percobaan job.
+      if (!input) return
+      // Ada job Pakti yang menunggu; bersihkan pencarian lama agar target antrean
+      // tidak tertahan selamanya oleh input yang masih fokus.
+      if (input.value.trim()) {
         clearSearchInput()
       }
       
       activeAutoJob = job
+      autoMessageSent = Boolean(job.messageSentAt) || hasLocalChatMessageSent(job.id)
       const message = job.messageTemplate || `Halo kak ${job.buyerUsername || ''}, berikut video dokumentasi paket untuk pesanan ${job.orderNumber || '-'} resi ${job.resiNumber}.`
-      const sent = await fillWebchatSearchAndAttach({ ...job, message })
+      const sent = await fillWebchatSearchAndAttach({
+        ...job,
+        message,
+        onMessageSent: async () => {
+          autoMessageSent = true
+          setLocalChatMessageSent(job.id, true)
+          await requestPaktiApi(`/api/chat-sends/${encodeURIComponent(job.id)}/message-sent`, stored, { method: 'POST' })
+        },
+      })
       if (!sent) {
         throw new Error('Tombol kirim Shopee Webchat tidak ditemukan.')
       }
@@ -1439,6 +1808,7 @@ async function fillWebchatSearchAndAttach(job) {
         throw new Error(`Gagal menandai chat terkirim (${sentResponse.status}).`)
       }
 
+      setLocalChatMessageSent(job.id, false)
       // Bersihkan pencarian untuk job berikutnya
       clearSearchInput()
       lastAutoJobId = job.id
@@ -1464,7 +1834,7 @@ async function fillWebchatSearchAndAttach(job) {
         if (stored) {
           await requestPaktiApi(`/api/chat-sends/${encodeURIComponent(activeAutoJob.id)}/failed`, stored, {
             method: 'POST',
-            body: JSON.stringify({ error: errorMessage }),
+            body: JSON.stringify({ error: errorMessage, messageSent: autoMessageSent }),
           }).catch(() => undefined)
         }
       }
@@ -1492,11 +1862,20 @@ async function fillWebchatSearchAndAttach(job) {
 if (isShopeeSellerHostname(location.hostname)) {
   let lastOrderScanError = ''
   let orderScanBusy = false
+  let initialOrderSweepDone = false
+  let orderScanTimer = null
+  let orderObserver = null
+  let watchedOrderRoute = ''
+
+  const ORDER_MUTATION_SELECTOR =
+    '[data-testid^="package-card-"], [data-testid*="order" i], [class*="order" i], [class*="package" i], [class*="product" i], [class*="item" i]'
 
   const scanShopeeOrders = () => {
     if (!isSupportedShopeeOrderAutomationPage() || orderScanBusy) return
     orderScanBusy = true
-    syncVisibleShopeeOrdersAndMaybePrepareShipping()
+    const includeNextViewport = !initialOrderSweepDone
+    initialOrderSweepDone = true
+    syncVisibleShopeeOrdersAndMaybePrepareShipping({ includeNextViewport })
       .then(() => {
         lastOrderScanError = ''
       })
@@ -1512,10 +1891,61 @@ if (isShopeeSellerHostname(location.hostname)) {
       })
   }
 
-  setTimeout(scanShopeeOrders, 2500)
-  setInterval(scanShopeeOrders, 10 * 60 * 1000)
-  window.addEventListener('focus', scanShopeeOrders)
+  const scheduleShopeeOrderScan = (delayMs = 1000) => {
+    if (!isSupportedShopeeOrderAutomationPage()) return
+    clearTimeout(orderScanTimer)
+    orderScanTimer = setTimeout(scanShopeeOrders, delayMs)
+  }
+
+  const isOrderMutation = (mutation) => {
+    const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement
+    if (target?.closest(ORDER_MUTATION_SELECTOR)) return true
+
+    return [...mutation.addedNodes].some(
+      (node) =>
+        node instanceof Element &&
+        (node.matches(ORDER_MUTATION_SELECTOR) || node.querySelector(ORDER_MUTATION_SELECTOR)),
+    )
+  }
+
+  const watchCurrentOrderRoute = () => {
+    const route = isSupportedShopeeOrderAutomationPage() ? location.href : ''
+    if (route === watchedOrderRoute) return
+
+    watchedOrderRoute = route
+    orderObserver?.disconnect()
+    orderObserver = null
+    clearTimeout(orderScanTimer)
+    initialOrderSweepDone = false
+
+    if (!route || !document.body) return
+
+    orderObserver = new MutationObserver((mutations) => {
+      if (orderScanBusy || document.hidden || !mutations.some(isOrderMutation)) return
+      scheduleShopeeOrderScan(900)
+    })
+    orderObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'data-testid', 'aria-label'],
+    })
+    scheduleShopeeOrderScan(1200)
+  }
+
+  const scanWhenVisible = () => {
+    watchCurrentOrderRoute()
+    scheduleShopeeOrderScan(0)
+  }
+
+  watchCurrentOrderRoute()
+  setInterval(watchCurrentOrderRoute, 1000)
+  setInterval(scanShopeeOrders, 10 * 1000)
+  window.addEventListener('popstate', watchCurrentOrderRoute)
+  window.addEventListener('hashchange', watchCurrentOrderRoute)
+  window.addEventListener('focus', scanWhenVisible)
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) scanShopeeOrders()
+    if (!document.hidden) scanWhenVisible()
   })
 }

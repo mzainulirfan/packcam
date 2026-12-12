@@ -19,6 +19,7 @@ type ChatSendRow = {
   attempts: number
   message_template: string | null
   error_message: string | null
+  message_sent_at: string | null
   prepared_at: string | null
   sent_at: string | null
   created_at: string
@@ -40,6 +41,8 @@ type ChatSendAttachment = {
   mimeType: string
 }
 
+type ChatSendShareFile = Partial<ChatSendAttachment> & { filePath: string }
+
 type OrderForChatSend = {
   id: string
   order_number: string
@@ -52,7 +55,8 @@ type AutoPrepareRecordingCandidate = {
   task_type: 'qc' | 'packing'
   order_id: string | null
   buyer_username: string | null
-  chat_status: ChatSendStatus | null
+  qc_chat_status: ChatSendStatus | null
+  packing_chat_status: ChatSendStatus | null
 }
 
 export type AutoPrepareRecordingChatSendsResult = {
@@ -165,6 +169,7 @@ function mapChatSend(row: ChatSendRow, apiBaseUrl = ''): RecordingChatSend {
     attempts: row.attempts,
     messageTemplate: row.message_template,
     errorMessage: row.error_message,
+    messageSentAt: row.message_sent_at,
     preparedAt: row.prepared_at,
     sentAt: row.sent_at,
     createdAt: row.created_at,
@@ -211,12 +216,24 @@ function getChatSendRow(id: string) {
   return db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
        WHERE id = ?
        LIMIT 1`,
     )
     .get(id.trim()) as ChatSendRow | undefined
+}
+
+function getChatSendForRecording(recordingId: string, buyerUsername: string) {
+  return db()
+    .prepare(
+      `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+       FROM recording_chat_sends
+       WHERE recording_id = ? AND lower(buyer_username) = lower(?)
+       LIMIT 1`,
+    )
+    .get(recordingId.trim(), buyerUsername.trim()) as ChatSendRow | undefined
 }
 
 export function prepareRecordingChatSend(input: {
@@ -227,9 +244,9 @@ export function prepareRecordingChatSend(input: {
   fallbackOrderNumber?: string | null
   messageTemplate?: string | null
   /**
-   * Saat true, job yang sudah `prepared` tetap `prepared` ketika lampirannya
-   * diperbarui. Dipakai auto-antre: video QC dibuat lebih dulu, lalu foto/video
-   * packing menyusul sebagai lampiran tanpa mereset progres extension.
+   * Saat true, job QC yang sudah `prepared` tetap `prepared` ketika foto/video
+   * packing menyusul sebagai lampiran pesan pertama. Jika QC sudah `sent`, job
+   * packing terpisah dibuat oleh `preparePackingFollowupRecordingChatSend`.
    */
   keepStatus?: boolean
 }) {
@@ -242,8 +259,8 @@ export function prepareRecordingChatSend(input: {
     throw new Error('Recording belum selesai.')
   }
 
-  if (recording.media_type !== 'video') {
-    throw new Error('Hanya dokumentasi video QC yang bisa jadi file utama Shopee Chat.')
+  if (recording.task_type === 'qc' && recording.media_type !== 'video') {
+    throw new Error('Dokumentasi QC yang dikirim ke Shopee Chat harus berupa video.')
   }
 
   const videoFilePath = normalizeOptionalString(input.videoFilePath)
@@ -266,13 +283,16 @@ export function prepareRecordingChatSend(input: {
   const keepStatusFlag = input.keepStatus === true ? 1 : 0
   const attachments = (input.attachments?.length ? input.attachments : [{ filePath: videoFilePath, fileName: fileNameFromPath(videoFilePath), mimeType: 'video/mp4' }])
     .map((attachment) => normalizeAttachment(attachment))
+  const defaultMessageTemplate = recording.task_type === 'packing'
+    ? `Halo kak ${buyerUsername}, sebagai pelengkap berikut dokumentasi packing untuk pesanan ${orderNumber ?? '-'} resi ${recording.resi_number}.`
+    : `Halo kak ${buyerUsername}, berikut video dokumentasi paket untuk pesanan ${orderNumber ?? '-'} resi ${recording.resi_number}.`
   const messageTemplate =
     normalizeOptionalString(input.messageTemplate) ??
-    `Halo kak ${buyerUsername}, berikut video dokumentasi paket untuk pesanan ${orderNumber ?? '-'} resi ${recording.resi_number}.`
+    defaultMessageTemplate
   db().prepare(
     `INSERT INTO recording_chat_sends (
        id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path, attachment_file_paths,
-       status, attempts, message_template, error_message, prepared_at, sent_at, created_at, updated_at
+       status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NULL, ?, ?)
      ON CONFLICT(recording_id, buyer_username) DO UPDATE SET
        order_id = excluded.order_id,
@@ -314,7 +334,7 @@ export function prepareRecordingChatSend(input: {
   const row = db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
        WHERE recording_id = ? AND buyer_username = ?
        LIMIT 1`,
@@ -340,13 +360,84 @@ function findCompletedRecordingForResi(resiNumber: string, taskType: 'qc' | 'pac
     .get(resiNumber.trim(), taskType, mediaType) as RecordingForChatSend | undefined
 }
 
+function findLatestCompletedPackingProofForResi(resiNumber: string) {
+  return db()
+    .prepare(
+      `SELECT id, resi_number, order_number, task_type, status, media_type
+       FROM recordings
+       WHERE lower(resi_number) = lower(?)
+         AND task_type = 'packing'
+         AND status = 'completed'
+         AND media_type IN ('video', 'photo')
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+    )
+    .get(resiNumber.trim()) as RecordingForChatSend | undefined
+}
+
+async function preparePackingFollowupRecordingChatSend(input: {
+  recording: RecordingForChatSend
+  qcVideo: RecordingForChatSend
+  prepareShareFile: (recordingId: string) => Promise<ChatSendShareFile>
+}) {
+  const qcOrder = getOrderForChatSend(input.qcVideo)
+  const savedQcJob = db()
+    .prepare(
+      `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+       FROM recording_chat_sends
+       WHERE recording_id = ? AND task_type = 'qc'
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+    )
+    .get(input.qcVideo.id) as ChatSendRow | undefined
+  const buyerUsername = normalizeOptionalString(qcOrder?.buyer_username) ?? normalizeOptionalString(savedQcJob?.buyer_username)
+  if (!buyerUsername) {
+    throw new Error('Order Shopee belum memiliki username pembeli untuk follow-up packing.')
+  }
+
+  const qcJob = getChatSendForRecording(input.qcVideo.id, buyerUsername)
+  if (qcJob?.status !== 'sent') {
+    throw new Error('Video QC harus terkirim sebelum bukti packing dikirim menyusul.')
+  }
+
+  const existingFollowup = db()
+    .prepare(
+      `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+       FROM recording_chat_sends
+       WHERE lower(resi_number) = lower(?)
+         AND lower(buyer_username) = lower(?)
+         AND task_type = 'packing'
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+    )
+    .get(input.recording.resi_number, buyerUsername) as ChatSendRow | undefined
+  if (existingFollowup) {
+    return mapChatSend(existingFollowup)
+  }
+
+  const packingFile = normalizeAttachment(await input.prepareShareFile(input.recording.id))
+  const mediaLabel = input.recording.media_type === 'photo' ? 'foto' : 'video'
+  const orderNumber = normalizeOptionalString(qcOrder?.order_number) ?? input.recording.order_number
+
+  return prepareRecordingChatSend({
+    recordingId: input.recording.id,
+    videoFilePath: packingFile.filePath,
+    attachments: [packingFile],
+    fallbackBuyerUsername: buyerUsername,
+    fallbackOrderNumber: orderNumber,
+    messageTemplate: `Halo kak ${buyerUsername}, sebagai pelengkap kami kirim ${mediaLabel} dokumentasi packing untuk pesanan ${orderNumber ?? '-'} resi ${input.recording.resi_number}.`,
+  })
+}
+
 export async function prepareBundledRecordingChatSend(input: {
   recordingId: string
   messageTemplate?: string | null
   fallbackBuyerUsername?: string | null
   fallbackOrderNumber?: string | null
   keepStatus?: boolean
-  prepareShareFile: (recordingId: string) => Promise<ChatSendAttachment>
+  prepareShareFile: (recordingId: string) => Promise<ChatSendShareFile>
 }) {
   const source = getRecordingForChatSend(input.recordingId)
   if (!source) {
@@ -357,25 +448,38 @@ export async function prepareBundledRecordingChatSend(input: {
   }
 
   let qcVideo: RecordingForChatSend | undefined
-  let packingPhoto: RecordingForChatSend | undefined
+  let packingProof: RecordingForChatSend | undefined
   if (source.task_type === 'qc' && source.media_type === 'video') {
     qcVideo = source
-    packingPhoto = findCompletedRecordingForResi(source.resi_number, 'packing', 'photo')
-  } else if (source.task_type === 'packing' && source.media_type === 'photo') {
+    packingProof = findLatestCompletedPackingProofForResi(source.resi_number)
+  } else if (source.task_type === 'packing') {
     qcVideo = findCompletedRecordingForResi(source.resi_number, 'qc', 'video')
-    packingPhoto = source
+    packingProof = source
   } else {
-    throw new Error('Shopee Chat hanya mendukung video QC, dengan foto packing sebagai lampiran tambahan bila ada.')
+    throw new Error('Shopee Chat mendukung video QC dengan foto/video packing sebagai lampiran.')
   }
 
   if (!qcVideo) {
     throw new Error('Video QC untuk resi ini belum ada.')
   }
 
+  if (source.task_type === 'packing') {
+    const qcOrder = getOrderForChatSend(qcVideo, input.fallbackOrderNumber)
+    const buyerUsername = normalizeOptionalString(qcOrder?.buyer_username) ?? normalizeOptionalString(input.fallbackBuyerUsername)
+    const qcJob = buyerUsername ? getChatSendForRecording(qcVideo.id, buyerUsername) : undefined
+    if (qcJob?.status === 'sent') {
+      return preparePackingFollowupRecordingChatSend({
+        recording: source,
+        qcVideo,
+        prepareShareFile: input.prepareShareFile,
+      })
+    }
+  }
+
   const qcVideoFile = normalizeAttachment(await input.prepareShareFile(qcVideo.id))
   const attachments = [qcVideoFile]
-  if (packingPhoto) {
-    attachments.push(normalizeAttachment(await input.prepareShareFile(packingPhoto.id)))
+  if (packingProof && packingProof.id !== qcVideo.id) {
+    attachments.push(normalizeAttachment(await input.prepareShareFile(packingProof.id)))
   }
 
   return prepareRecordingChatSend({
@@ -403,27 +507,44 @@ export async function prepareReadyRecordingChatSendsForToday(input: {
       `SELECT r.id, r.resi_number, r.task_type,
               o.id AS order_id,
               o.buyer_username,
-              cs.status AS chat_status
+              (
+                SELECT cs.status
+                FROM recording_chat_sends cs
+                WHERE lower(cs.resi_number) = lower(r.resi_number)
+                  AND lower(cs.buyer_username) = lower(o.buyer_username)
+                  AND cs.task_type = 'qc'
+                ORDER BY cs.updated_at DESC
+                LIMIT 1
+              ) AS qc_chat_status,
+              (
+                SELECT cs.status
+                FROM recording_chat_sends cs
+                WHERE lower(cs.resi_number) = lower(r.resi_number)
+                  AND lower(cs.buyer_username) = lower(o.buyer_username)
+                  AND cs.task_type = 'packing'
+                ORDER BY cs.updated_at DESC
+                LIMIT 1
+              ) AS packing_chat_status
        FROM recordings r
        LEFT JOIN orders o
          ON o.source = 'shopee'
         AND lower(o.tracking_number) = lower(r.resi_number)
-       LEFT JOIN recording_chat_sends cs
-          ON lower(cs.resi_number) = lower(r.resi_number)
-         AND cs.buyer_username = o.buyer_username
         WHERE r.status = 'completed'
           AND r.task_type = ?
           AND r.record_date = ?
           AND r.media_type IN ('video', 'photo')
-        ORDER BY r.updated_at ASC
+        ORDER BY r.updated_at DESC
         LIMIT ?`,
     )
     .all(taskType, today, scanLimit) as AutoPrepareRecordingCandidate[]
 
   const result: AutoPrepareRecordingChatSendsResult = { created: [], skipped: [], failed: [] }
+  const handledResis = new Set<string>()
 
   for (const recording of candidates) {
     if (result.created.length >= limit) break
+    const resiKey = recording.resi_number.trim().toLowerCase()
+    if (handledResis.has(resiKey)) continue
 
     if (!recording.order_id) {
       result.skipped.push({ recordingId: recording.id, resiNumber: recording.resi_number, reason: 'Order Shopee untuk resi ini belum ada.' })
@@ -435,13 +556,27 @@ export async function prepareReadyRecordingChatSendsForToday(input: {
       continue
     }
 
-    if (recording.chat_status) {
-      result.skipped.push({ recordingId: recording.id, resiNumber: recording.resi_number, reason: `Job chat sudah ${recording.chat_status}.` })
+    if (recording.packing_chat_status) {
+      result.skipped.push({ recordingId: recording.id, resiNumber: recording.resi_number, reason: `Job packing sudah ${recording.packing_chat_status}.` })
+      handledResis.add(resiKey)
+      continue
+    }
+
+    if (taskType === 'qc' && recording.qc_chat_status) {
+      result.skipped.push({ recordingId: recording.id, resiNumber: recording.resi_number, reason: `Job QC sudah ${recording.qc_chat_status}.` })
+      handledResis.add(resiKey)
+      continue
+    }
+
+    if (taskType === 'packing' && recording.qc_chat_status && recording.qc_chat_status !== 'sent') {
+      result.skipped.push({ recordingId: recording.id, resiNumber: recording.resi_number, reason: `Job QC masih ${recording.qc_chat_status}.` })
+      handledResis.add(resiKey)
       continue
     }
 
     try {
       result.created.push(await prepareBundledRecordingChatSend({ recordingId: recording.id, prepareShareFile: input.prepareShareFile }))
+      handledResis.add(resiKey)
     } catch (error) {
       result.failed.push({
         recordingId: recording.id,
@@ -458,7 +593,7 @@ export function listPendingChatSends(apiBaseUrl = '') {
   const rows = db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
        WHERE status IN ('pending', 'failed')
          AND attempts < ?
@@ -475,7 +610,7 @@ export function listRecentChatSends(limit = 20, apiBaseUrl = '') {
   const rows = db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
        ORDER BY updated_at DESC
        LIMIT ?`,
@@ -495,7 +630,7 @@ export function listChatSendsByRecordingIds(recordingIds: string[], apiBaseUrl =
   const rows = db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
         WHERE recording_id IN (${placeholders})
            OR lower(resi_number) IN (
@@ -540,7 +675,40 @@ export function getChatSendStats() {
   }
 }
 
-export function updateChatSendStatus(id: string, status: Exclude<ChatSendStatus, 'pending'>, errorMessage?: string | null) {
+export function markChatSendMessageSent(id: string) {
+  const row = getChatSendRow(id)
+  if (!row) {
+    throw new Error('Job kirim chat tidak ditemukan.')
+  }
+  if (row.status === 'cancelled') {
+    throw new Error('Job kirim chat sudah dibatalkan.')
+  }
+  if (row.status === 'sent') {
+    return mapChatSend(row)
+  }
+
+  const timestamp = nowIso()
+  db().prepare(
+    `UPDATE recording_chat_sends
+     SET message_sent_at = COALESCE(message_sent_at, ?), updated_at = ?
+     WHERE id = ?`,
+  ).run(timestamp, timestamp, id)
+
+  const updated = getChatSendRow(id)
+  if (!updated) {
+    throw new Error('Job kirim chat tidak ditemukan.')
+  }
+
+  broadcastBackendEvent('chat-sends-updated', { id: updated.id, status: updated.status })
+  return mapChatSend(updated)
+}
+
+export function updateChatSendStatus(
+  id: string,
+  status: Exclude<ChatSendStatus, 'pending'>,
+  errorMessage?: string | null,
+  options: { messageSent?: boolean } = {},
+) {
   const row = getChatSendRow(id)
   if (!row) {
     throw new Error('Job kirim chat tidak ditemukan.')
@@ -553,6 +721,7 @@ export function updateChatSendStatus(id: string, status: Exclude<ChatSendStatus,
      SET status = ?,
          attempts = ?,
           error_message = ?,
+         message_sent_at = CASE WHEN ? = 1 OR ? = 'sent' THEN COALESCE(message_sent_at, ?) ELSE message_sent_at END,
          prepared_at = CASE WHEN ? IN ('prepared', 'sent') THEN COALESCE(prepared_at, ?) ELSE prepared_at END,
          sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END,
          updated_at = ?
@@ -561,6 +730,9 @@ export function updateChatSendStatus(id: string, status: Exclude<ChatSendStatus,
     status,
     nextAttempts,
     status === 'failed' || status === 'cancelled' ? normalizeOptionalString(errorMessage) ?? 'Extension gagal menyiapkan chat.' : null,
+    options.messageSent === true ? 1 : 0,
+    status,
+    timestamp,
     status,
     timestamp,
     status,

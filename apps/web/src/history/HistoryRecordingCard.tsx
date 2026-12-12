@@ -27,6 +27,8 @@ export function HistoryRecordingCard({
   onDownload,
   onDelete,
 }: HistoryRecordingCardProps) {
+  const chatStageLabel = record.taskType === 'packing' ? 'Packing' : 'QC'
+
   return (
     <div className={`overflow-hidden rounded-xl border bg-white ${isSelected ? 'border-[#0075de] ring-1 ring-[#0075de]/20' : 'border-[#e6e6e6]'}`}>
       <div className="flex items-center justify-between gap-2 border-b border-[#e6e6e6] bg-[#fbfaf9] px-3 py-2">
@@ -69,7 +71,13 @@ export function HistoryRecordingCard({
           ) : null}
           {chatSend ? (
             <span className="inline-flex rounded-full border border-[#e6e6e6] bg-white px-2 py-1 font-['Inter'] text-[11px] text-[#615d59]">
-              {chatSend.status === 'sent' ? 'Terkirim' : chatSend.status === 'prepared' ? 'Siap kirim' : 'Antri'} · {chatSend.buyerUsername}
+              {chatSend.status === 'sent'
+                ? `${chatStageLabel} terkirim`
+                : chatSend.status === 'prepared'
+                  ? `${chatStageLabel} siap kirim`
+                  : chatSend.status === 'failed' || chatSend.status === 'cancelled'
+                    ? `${chatStageLabel} gagal`
+                    : `${chatStageLabel} dalam antrean`} · {chatSend.buyerUsername}
             </span>
           ) : null}
         </div>

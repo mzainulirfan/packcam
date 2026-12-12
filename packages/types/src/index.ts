@@ -283,6 +283,7 @@ export type RecordingChatSend = {
   attempts: number
   messageTemplate: string | null
   errorMessage: string | null
+  messageSentAt?: string | null
   preparedAt: string | null
   sentAt: string | null
   createdAt: string

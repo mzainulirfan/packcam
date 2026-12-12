@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const requiredFiles = ['manifest.json', 'popup.html', 'popup.css', 'popup.js', 'content.js']
+const requiredFiles = ['manifest.json', 'popup.html', 'popup.css', 'popup.js', 'content.js', 'background.js']
 const root = path.resolve(import.meta.dirname, '..')
 
 for (const file of requiredFiles) {

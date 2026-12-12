@@ -356,7 +356,12 @@ function QueueTable({
               <Td className="font-medium text-[#000000]">{job.buyerUsername}</Td>
               <Td><span className="block text-[#000000]">{job.orderNumber ?? '-'}</span><span className="mt-0.5 block text-[12px] text-[#a39e98]">{job.type} · {job.trackingNumber ?? '-'}</span></Td>
               <Td className="max-w-[340px] text-[#615d59]"><span className="block truncate" title={job.message}>{job.message}</span></Td>
-              <Td><StatusBadge status={job.status} /></Td>
+              <Td>
+                <div className="grid justify-items-start gap-1">
+                  <StatusBadge status={job.status} />
+                  {job.errorMessage ? <span className="max-w-[280px] text-[11px] leading-4 text-[#a33b32]" title={job.errorMessage}>{job.errorMessage}</span> : null}
+                </div>
+              </Td>
               <Td className="text-right">
                 {job.status === 'failed' || job.status === 'cancelled' ? (
                   <Button

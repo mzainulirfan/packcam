@@ -1049,13 +1049,14 @@ function scheduleRecordingWatermark(recording: RecordingRow | null) {
  * Antrekan bukti Shopee secara otomatis begitu rekaman selesai.
  *
  * - Video QC langsung menjadi file utama antrean walau foto packing belum ada.
- * - Foto/video packing yang menyusul hanya melengkapi lampiran job yang sudah ada.
+ * - Packing ikut ke pesan QC bila antrean QC belum terkirim.
+ * - Setelah QC terkirim, packing dibuat sebagai job follow-up tersendiri.
  * - Dijalankan berurutan setelah watermark supaya file share tidak memakai video
  *   yang belum diberi watermark.
  */
 function scheduleAutoQueueShopeeProof(recording: RecordingRow) {
   watermarkQueue = watermarkQueue
-    .then(() => autoQueueShopeeProofForResi(recording.resi_number))
+    .then(() => autoQueueShopeeProofForResi(recording.resi_number, { recordingId: recording.id }))
     .catch((error) => {
       reportLastError(
         error instanceof Error ? error.message : 'Gagal memasukkan bukti Shopee ke antrean otomatis.',
@@ -1074,7 +1075,7 @@ const defaultShareFilePreparer: ShareFilePreparer = (id) =>
 
 export function autoQueueShopeeProofForResi(
   resiNumber: string,
-  options: { prepareShareFile?: ShareFilePreparer } = {},
+  options: { prepareShareFile?: ShareFilePreparer; recordingId?: string } = {},
 ) {
   const normalized = resiNumber.trim()
   if (!normalized) {
@@ -1099,6 +1100,8 @@ export function autoQueueShopeeProofForResi(
       return
     }
 
+    const triggerRecording = options.recordingId ? getRecordingById(options.recordingId) : null
+
     // Guard: auto-antre hanya kalau order Shopee + username pembeli sudah ada.
     // Kalau belum, biarkan manual dari History karena butuh prompt username.
     const order = getShopeeOrderByResi(normalized)
@@ -1110,27 +1113,35 @@ export function autoQueueShopeeProofForResi(
       .prepare(
         `SELECT recording_id, status FROM recording_chat_sends
          WHERE lower(resi_number) = lower(?)
+           AND task_type = 'qc'
            AND status IN ('pending', 'prepared', 'sent')
          ORDER BY updated_at DESC
          LIMIT 1`,
       )
       .get(normalized) as { recording_id: string; status: string } | undefined
 
-    // Job yang sudah terkirim tidak boleh diubah lagi.
-    if (existing?.status === 'sent') {
+    // Rekaman QC yang berbeda (mis. QC diulang) tidak memakai job lama.
+    if (existing && existing.recording_id !== qcVideo.id) {
       return
     }
 
-    // Job lama dari rekaman QC lain (mis. QC diulang) dibiarkan manual agar tidak duplikat.
-    if (existing && existing.recording_id !== qcVideo.id) {
+    // Jika QC sudah terkirim, packing menyusul sebagai job terpisah agar video QC
+    // tidak terkirim ulang. Perubahan QC yang sudah dikirim tetap diabaikan.
+    if (existing?.status === 'sent') {
+      if (triggerRecording?.task_type === 'packing') {
+        const { prepareBundledRecordingChatSend } = await import('./chatSendStore')
+        await prepareBundledRecordingChatSend({
+          recordingId: triggerRecording.id,
+          prepareShareFile: options.prepareShareFile ?? defaultShareFilePreparer,
+        })
+      }
       return
     }
 
     const { prepareBundledRecordingChatSend } = await import('./chatSendStore')
     await prepareBundledRecordingChatSend({
       recordingId: qcVideo.id,
-      // Job baru dibuat sebagai pending. Untuk job yang sudah ada (foto/video packing
-      // menyusul), lampiran diperbarui tanpa menurunkan status prepared.
+      // Jika QC masih dalam antrean, foto/video packing ikut ke pesan awal.
       keepStatus: Boolean(existing),
       prepareShareFile: options.prepareShareFile ?? defaultShareFilePreparer,
     })

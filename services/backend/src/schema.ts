@@ -241,6 +241,7 @@ export const SCHEMA_SQL = [
     attempts INTEGER NOT NULL DEFAULT 0,
     message_template TEXT,
     error_message TEXT,
+    message_sent_at TEXT,
     prepared_at TEXT,
     sent_at TEXT,
     created_at TEXT NOT NULL,

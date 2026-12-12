@@ -30,6 +30,16 @@ function setStatus(value) {
   statusText.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
 }
 
+function updatePaktiOrderSyncBadge(state) {
+  try {
+    void chrome.runtime
+      .sendMessage({ type: 'PAKTI_ORDER_SYNC_BADGE', state })
+      .catch(() => undefined)
+  } catch {
+    // Abaikan bila service worker extension belum siap.
+  }
+}
+
 function normalizeBaseUrl(value) {
   return (value || DEFAULT_API_BASE_URL).trim().replace(/\/+$/, '')
 }
@@ -92,6 +102,7 @@ function getPageMode(value) {
   if (isShopeeWebchatUrl(value)) return { key: 'webchat', label: 'Webchat — siap kirim', tone: 'ok' }
   if (isShopeeShippingOrderUrl(value)) return { key: 'shipping', label: 'Pesanan Dikirim', tone: 'ok' }
   if (isShopeeProcessedToShipOrderUrl(value)) return { key: 'toship', label: 'Siap Dikirim', tone: 'ok' }
+  if (isShopeeOrderUrl(value, 'toship')) return { key: 'toship-watch', label: 'Pantau status proses', tone: 'ok' }
   if (isShopeeOrderUrl(value)) return { key: 'order-other', label: 'Halaman order lain', tone: 'warn' }
   try {
     const url = new URL(value || '')
@@ -103,7 +114,7 @@ function getPageMode(value) {
 }
 
 function applyPageMode(mode) {
-  const onOrderPage = mode.key === 'toship' || mode.key === 'shipping' || mode.key === 'order-other'
+  const onOrderPage = mode.key === 'toship' || mode.key === 'toship-watch' || mode.key === 'shipping' || mode.key === 'order-other'
   const onWebchat = mode.key === 'webchat'
   syncButton.disabled = mode.key !== 'toship'
   prepareShippingChatsButton.disabled = mode.key !== 'shipping'
@@ -214,6 +225,7 @@ async function extractOrdersFromPage() {
 
 async function syncOrders() {
   syncButton.disabled = true
+  let syncStarted = false
   try {
     const config = await saveConfig()
     const tab = await getActiveTab()
@@ -231,6 +243,8 @@ async function syncOrders() {
     }
 
     setStatus(`Syncing ${orders.length} order...`)
+    syncStarted = true
+    updatePaktiOrderSyncBadge('syncing')
     const response = await fetch(`${config.apiBaseUrl}/api/import/shopee/orders`, {
       method: 'POST',
       credentials: 'include',
@@ -258,8 +272,10 @@ async function syncOrders() {
     const updated = result.updated ?? 0
     const skipped = result.skipped ?? 0
     setStatus(`Tersync ${orders.length} order: ${imported} baru, ${updated} update, ${skipped} dilewati.`)
+    updatePaktiOrderSyncBadge('success')
   } catch (error) {
     setStatus(error instanceof Error ? error.message : 'Sync gagal.')
+    if (syncStarted) updatePaktiOrderSyncBadge('error')
   } finally {
     syncButton.disabled = false
   }
