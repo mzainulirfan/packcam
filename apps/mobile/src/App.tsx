@@ -40,6 +40,7 @@ import {
   readPackingSessionApi,
   readShopeeChatSendsByRecordingIdsApi,
 } from '@pakti/api-client'
+import { getBuildInfo } from '@pakti/shared'
 import { DEFAULT_APP_SETTINGS } from '@pakti/shared/defaults'
 import type { AppSettings, OperatorSession, PackingWorkSession, RecordingRow, ShopeeOrder, SystemConfig, WorkTask } from '@pakti/types'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -82,7 +83,10 @@ import './components/MobileNavigation.css'
 import './Login.css'
 import './history/History.css'
 
+const buildInfo = getBuildInfo()
+
 type TabKey = 'scan' | 'history' | 'session'
+
 
 type LoginFormState = {
   operatorName: string
@@ -1717,7 +1721,7 @@ function App() {
         <header className="login-brand">
           <div className="login-brand-identity">
             <span className="brand-badge">{brandMark}</span>
-            <div><h1>{appName}</h1><p>Pakti Mobile</p></div>
+            <div><h1>{appName}</h1><p title={buildInfo.buildTime}>Mobile · {buildInfo.label}</p></div>
           </div>
           <Button type="button" variant="outline" size="icon" onClick={toggleTheme} aria-label={isDarkTheme ? 'Aktifkan mode terang' : 'Aktifkan mode gelap'}>
             <HugeiconsIcon icon={isDarkTheme ? Sun03Icon : Moon02Icon} size={18} />
@@ -1833,7 +1837,7 @@ function App() {
           <span className="mobile-topbar-mark" aria-hidden="true">{brandMark}</span>
           <div className="mobile-topbar-identity">
             <h1>{appName}</h1>
-            <span>Mobile</span>
+            <span title={buildInfo.buildTime}>Mobile · {buildInfo.label}</span>
           </div>
         </div>
         <div className="mobile-topbar-actions">

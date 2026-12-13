@@ -1,17 +1,14 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import fs from 'node:fs'
-import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import tailwindcss from '@tailwindcss/vite'
+import { defineBuildInfo } from './scripts/build-info'
 
 // https://vite.dev/config/
 const httpsPfxPath = process.env.VITE_DEV_HTTPS_PFX
 const httpsPfxPassword = process.env.VITE_DEV_HTTPS_PFX_PASSWORD ?? ''
-const packageJson = JSON.parse(
-  readFileSync(new URL('./package.json', import.meta.url), 'utf8'),
-) as { version: string }
 
 function resolveHttpsConfig() {
   if (!httpsPfxPath || !fs.existsSync(httpsPfxPath)) {
@@ -134,8 +131,5 @@ export default defineConfig({
     strictPort: true,
     https: resolveHttpsConfig(),
   },
-  define: {
-    __APP_VERSION__: JSON.stringify(packageJson.version),
-    __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
-  },
+  define: defineBuildInfo(),
 })

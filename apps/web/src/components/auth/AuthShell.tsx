@@ -1,6 +1,9 @@
 import type { ReactNode } from 'react'
+import { getBuildInfo } from '@pakti/shared'
 
 import { cn } from '../../lib/utils'
+
+const buildInfo = getBuildInfo()
 
 type Highlight = {
   marker?: string
@@ -47,6 +50,7 @@ export function AuthShell({
           </div>
         </header>
         {children}
+        <p className="mt-4 text-center text-[11px] text-[#615d59]" title={buildInfo.buildTime}>{buildInfo.label}</p>
       </div>
     </div>
   )

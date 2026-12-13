@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { defineBuildInfo } from '../../scripts/build-info'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const httpsPfxPath = process.env.VITE_DEV_HTTPS_PFX
@@ -67,5 +68,6 @@ export default defineConfig({
   },
   define: {
     __APP_ROOT__: JSON.stringify(repoRoot),
+    ...defineBuildInfo(),
   },
 })

@@ -22,6 +22,7 @@ import { navigateTo, useActivePage, useRouteState } from './app/uiState'
 import { startRealtimeBridge, stopRealtimeBridge } from './app/realtime'
 import { resolveStartupMode } from './app/startupFlow'
 import { getBootstrapStatusApi } from '@pakti/api-client'
+import { getBuildInfo } from '@pakti/shared'
 import { getSystemConfigCssVars, useSystemConfig } from '@pakti/shared/systemConfig'
 import { OperatorLoginPage } from './pages/OperatorLoginPage'
 import { WelcomePage } from './pages/WelcomePage'
@@ -74,6 +75,7 @@ const PAGE_COMPONENTS: Record<PageId, ReactElement> = {
 }
 
 const ADMIN_ONLY_PAGES = new Set<PageId>(['shopee', 'users', 'settings', 'health', 'admin'])
+const buildInfo = getBuildInfo()
 
 function App() {
   const activePage = useActivePage()
@@ -300,6 +302,7 @@ function App() {
                   <HugeiconsIcon icon={ArrowRightFromLineIcon} size={14} strokeWidth={1.9} />
                 </span>
               </button>
+              <small className="sidebar-session__build" title={buildInfo.buildTime}>{buildInfo.label}</small>
             </div>
           </div>
         </aside>
@@ -318,7 +321,10 @@ function App() {
               </button>
               <div className="dashboard-header__heading">
                 <h2>{systemConfig.appName}</h2>
-                <p>{activePage === 'history' ? 'History Dokumentasi' : activeItem.label}</p>
+                <p>
+                  {activePage === 'history' ? 'History Dokumentasi' : activeItem.label}
+                  {' · '}<span title={buildInfo.buildTime}>{buildInfo.label}</span>
+                </p>
               </div>
             </div>
             <button className="dashboard-header__avatar" type="button" onClick={() => logoutOperator()} title="Keluar">

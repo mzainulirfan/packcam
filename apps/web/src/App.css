@@ -340,6 +340,14 @@
   border-color: #d8d5d1;
 }
 
+.sidebar-session__build {
+  display: block;
+  margin-top: 7px;
+  color: #615d59;
+  font-size: 11px;
+  text-align: center;
+}
+
 .sidebar-session__avatar {
   display: grid;
   height: 28px;

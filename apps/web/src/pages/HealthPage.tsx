@@ -191,7 +191,9 @@ export function HealthPage() {
           <p className="mt-2 max-w-2xl font-['Inter'] text-[14px] leading-6 text-[#615d59]">Diagnosa runtime, server, storage, dan reset data operasional dari satu panel.</p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex h-7 items-center justify-center gap-1.5 rounded-full border border-[#e6e6e6] bg-white px-3 font-['Inter'] text-[11px] font-semibold text-[#31302e]">v{buildInfo.version}</span>
+          <span className="inline-flex h-7 items-center justify-center gap-1.5 rounded-full border border-[#e6e6e6] bg-white px-3 font-['Inter'] text-[11px] font-semibold text-[#31302e]" title={buildInfo.buildTime}>
+            v{buildInfo.version} · {buildInfo.label}
+          </span>
           <Button type="button" variant="outline" onClick={() => void refreshHealth()} className="h-7 rounded-[8px] border border-[#e6e6e6] bg-white px-3 font-['Inter'] text-[12px] font-medium text-[#31302e] hover:bg-[#f6f5f4]">
             <HugeiconsIcon icon={RefreshIcon} size={14} strokeWidth={1.9} /> Refresh
           </Button>
