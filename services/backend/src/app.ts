@@ -9,9 +9,11 @@ import { selectHistoryActivityWindow } from './historyWindow'
 import { DEFAULT_APP_SETTINGS, DEFAULT_SYSTEM_CONFIG } from '@pakti/shared/defaults'
 import type { AppSettings, ShopeeOrder } from '@pakti/types'
 
-import { calculatePackingPayForOrder, clearAllData, clearLastError, clearScanData, authenticateOperator, appendRecordingChunk, cancelPackerAdjustment, cancelPackingPaymentDraft, closePackingSession, confirmPackingPaymentDraft, createPackerAdjustment, createPackingPayment, createPackingPaymentDraft, createPackingPayRule, createPackingSession, createRecordingDraft, createScanLog, createSession, deleteOperatorProfile, deletePackingPayRule, deletePackingSession, deleteRecording, deleteSessionById, deleteShopeeOrderByOrderNumber, finalizeRecording, getActivePackingSession, getBootstrapStatus, getChatSendStats, getDashboardSummary, getHealthSnapshot, getNextPendingShippingChatSend, getPackingPaymentById, getPackingPaymentDraftById, getPackingSessionById, getRecordingById, getShopeeOrderByOrderNumber, getShopeeOrderByResi, getShopeeOrderStats, getShippingChatSendStats, importShopeeOrders, invalidateCompletedRecordingsForResi, listChatSendsByRecordingIds, listOperatorProfiles, listPackerAdjustments, listPackingOperators, listPackingPayRules, listPackingPaymentDrafts, listPackingPayments, listPackingSessions, listPackingSessionsForOperator, listPendingChatSends, listRecentChatSends, listRecentShippingChatSends, listRecentShopeeOrders, listRecordings, listRecordingsByResi, listScanLogs, listShopeeOrderResisByOrderNumberSearch, markChatSendMessageSent, mergePackingSessions, prepareBundledRecordingChatSend, prepareReadyRecordingChatSendsForToday, prepareRecordingShareFile, prepareShippingChatSends, readLastError, readSettings, readSystemConfig, reportLastError, recoverRecordingDraft, reopenPackingSession, resolveSession, resetOperatorPassword, retryChatSend, retryShippingChatSend, savePackingPhotoRecord, saveSettings, saveSystemConfig, updateChatSendStatus, updatePackingPayRule, updatePackingRecordingPayRule, updateSessionTaskType, updateShippingChatSendStatus, upsertOperatorProfile, waitForRecordingWatermark } from './store'
+import { calculatePackingPayForOrder, clearAllData, clearLastError, clearScanData, authenticateOperator, appendRecordingChunk, cancelPackerAdjustment, cancelPackingPaymentDraft, closePackingSession, confirmPackingPaymentDraft, createPackerAdjustment, createPackingPayment, createPackingPaymentDraft, createPackingPayRule, createPackingSession, createRecordingDraft, createScanLog, createSession, deleteOperatorProfile, deletePackingPayRule, deletePackingSession, deleteRecording, deleteSessionById, deleteShopeeOrderByOrderNumber, finalizeRecording, getActivePackingSession, getBootstrapStatus, getChatSendStats, getDashboardSummary, getHealthSnapshot, getNextPendingShippingChatSend, getPackingPaymentById, getPackingPaymentDraftById, getPackingSessionById, getRecordingById, getShopeeOrderByOrderNumber, getShopeeOrderByResi, getShopeeOrderStats, getShippingChatSendStats, importShopeeOrders, invalidateCompletedRecordingsForResi, listChatSendsByRecordingIds, listOperatorProfiles, listPackerAdjustments, listPackingOperators, listPackingPayRules, listPackingPaymentDrafts, listPackingPayments, listPackingSessions, listPackingSessionsForOperator, listPendingChatSends, listRecentChatSends, listRecentShippingChatSends, listRecentShopeeOrders, listRecordings, listRecordingsByResi, listScanLogs, listShopeeOrderResisByOrderNumberSearch, mergePackingSessions, prepareBundledRecordingChatSend, prepareReadyRecordingChatSendsForToday, prepareRecordingShareFile, prepareShippingChatSends, readLastError, readSettings, readSystemConfig, reportLastError, recoverRecordingDraft, reopenPackingSession, resolveSession, resetOperatorPassword, retryChatSend, retryShippingChatSend, savePackingPhotoRecord, saveSettings, saveSystemConfig, updatePackingPayRule, updatePackingRecordingPayRule, updateSessionTaskType, updateShippingChatSendStatus, upsertOperatorProfile, waitForRecordingWatermark } from './store'
 import type { ShippingChatOrderInput } from './store/shippingChatSendStore'
 import { clearSessionCookie, getRequestSessionId, normalizeRole, readStringField, sendError, sendOk, setSessionCookie } from './http'
+import { claimChatSend, resolveUnconfirmedChatSend, updateClaimedChatSend } from './store/chatSendStore'
+import { autoQueueShopeeProofForResi, queueShopeeProofAfterOrderImport } from './store/recordingStore'
 import type { HttpSession } from './http'
 import { ensureServerStorage, getUploadsDir } from './db'
 import { appendFileAccessToken, hasValidFileAccessToken } from './fileAccess'
@@ -869,7 +871,15 @@ app.post('/api/import/shopee/orders', requireOrderImportAccess, (req, res) => {
       return sendError(res, 400, 'orders wajib berisi minimal 1 order.')
     }
 
-    return sendOk(res, importShopeeOrders(orders))
+    const result = importShopeeOrders(orders)
+    const syncedResis = orders.flatMap((order) => {
+      if (typeof order?.trackingNumber === 'string' && order.trackingNumber.trim()) return [order.trackingNumber]
+      const merged = typeof order?.orderNumber === 'string' ? getShopeeOrderByOrderNumber(order.orderNumber) : null
+      return merged?.trackingNumber ? [merged.trackingNumber] : []
+    })
+    void queueShopeeProofAfterOrderImport(syncedResis)
+      .catch((error) => reportLastError(error instanceof Error ? error.message : 'Gagal memulihkan antrean Shopee.'))
+    return sendOk(res, result)
   } catch (error) {
     return sendError(res, 400, error instanceof Error ? error.message : 'Gagal import order Shopee.')
   }
@@ -1147,6 +1157,13 @@ app.post('/api/recordings', (req, res) => {
   }
 
   try {
+    const replaceRecordingId = typeof req.body?.replaceRecordingId === 'string' ? req.body.replaceRecordingId.trim() : ''
+    if (replaceRecordingId) {
+      const original = getRecordingById(replaceRecordingId)
+      if (!original || !canSessionWriteRecording(session, original)) {
+        return sendError(res, 403, 'Bukti ini tidak bisa diganti oleh sesi login saat ini.')
+      }
+    }
     const draft = createRecordingDraft({
       id: typeof req.body?.id === 'string' ? req.body.id : undefined,
       resiNumber: readStringField(req.body?.resiNumber, 'resiNumber'),
@@ -1162,6 +1179,7 @@ app.post('/api/recordings', (req, res) => {
       mediaType: req.body?.mediaType === 'photo' ? 'photo' : 'video',
       mimeType: typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : null,
       packingSessionId: typeof req.body?.packingSessionId === 'string' ? req.body.packingSessionId.trim() : null,
+      replaceRecordingId,
     })
 
     return sendOk(res, draft)
@@ -1368,11 +1386,17 @@ app.post('/api/recordings/:id/chat-send/prepare', async (req, res) => {
 app.post('/api/chat-sends/auto-prepare-ready', requireSessionOrExtensionKey, async (req, res) => {
   try {
     const rawLimit = Number(req.body?.limit ?? 5)
-    const result = await prepareReadyRecordingChatSendsForToday({
-      limit: Number.isFinite(rawLimit) ? rawLimit : 5,
-      taskType: req.body?.taskType === 'qc' ? 'qc' : 'packing',
-      prepareShareFile: prepareRecordingShareFile,
-    })
+    const limit = Math.min(20, Math.max(1, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 5)))
+    const taskType = req.body?.taskType === 'all' ? 'qc' : req.body?.taskType === 'qc' ? 'qc' : 'packing'
+    const result = await prepareReadyRecordingChatSendsForToday({ limit, taskType, prepareShareFile: prepareRecordingShareFile })
+    if (req.body?.taskType === 'all' && result.created.length < limit) {
+      const packing = await prepareReadyRecordingChatSendsForToday({
+        limit: limit - result.created.length, taskType: 'packing', prepareShareFile: prepareRecordingShareFile,
+      })
+      result.created.push(...packing.created)
+      result.skipped.push(...packing.skipped)
+      result.failed.push(...packing.failed)
+    }
 
     return sendOk(res, {
       ...result,
@@ -1384,7 +1408,14 @@ app.post('/api/chat-sends/auto-prepare-ready', requireSessionOrExtensionKey, asy
 })
 
 app.get('/api/chat-sends/pending', requireSessionOrExtensionKey, (req, res) => {
-  sendOk(res, listPendingChatSends(getPublicApiBaseUrl(req)))
+  // Older extensions consume this URL directly. New workers must claim a job.
+  const jobs = req.query.preview === '1' ? listPendingChatSends(getPublicApiBaseUrl(req)) : []
+  sendOk(res, jobs)
+})
+
+app.post('/api/chat-sends/claim', requireSessionOrExtensionKey, (req, res) => {
+  const id = typeof req.body?.id === 'string' ? req.body.id : null
+  return sendOk(res, claimChatSend(getPublicApiBaseUrl(req), id))
 })
 
 app.get('/api/chat-sends/recent', requireSessionOrExtensionKey, (req, res) => {
@@ -1404,48 +1435,46 @@ app.get('/api/chat-sends/by-recordings', requireSession, (req, res) => {
   sendOk(res, listChatSendsByRecordingIds(ids, getPublicApiBaseUrl(req)))
 })
 
-app.post('/api/chat-sends/:id/prepared', requireSessionOrExtensionKey, (req, res) => {
+function queuePackingFollowup(resi: string) {
+  const packing = listRecordingsByResi(resi).find((record) => record.task_type === 'packing' && record.status === 'completed')
+  if (packing) {
+    void autoQueueShopeeProofForResi(resi, { recordingId: packing.id }).catch((error) => {
+      reportLastError(error instanceof Error ? error.message : 'Gagal menyiapkan kiriman susulan packing.')
+    })
+  }
+}
+
+app.post('/api/chat-sends/:id/progress', requireSessionOrExtensionKey, (req, res) => {
   try {
     const params = req.params as Record<string, string | undefined>
-    return sendOk(res, updateChatSendStatus(params.id ?? '', 'prepared'))
+    const action: unknown = req.body?.action
+    if (action !== 'start' && action !== 'confirm' && action !== 'sent' && action !== 'failed' && action !== 'cancelled') {
+      return sendError(res, 400, 'Tahap pengiriman tidak valid.')
+    }
+    const job = updateClaimedChatSend({
+      id: params.id ?? '',
+      token: readStringField(req.body?.claimToken, 'claimToken'),
+      action,
+      filePath: typeof req.body?.filePath === 'string' ? req.body.filePath : null,
+      error: typeof req.body?.error === 'string' ? req.body.error : null,
+      messageSent: req.body?.messageSent === true,
+    })
+    if (job.status === 'sent' && job.taskType === 'qc') queuePackingFollowup(job.resiNumber)
+    return sendOk(res, job)
   } catch (error) {
-    return sendError(res, 400, error instanceof Error ? error.message : 'Gagal memperbarui status chat.')
+    return sendError(res, 409, error instanceof Error ? error.message : 'Gagal memperbarui status chat.')
   }
 })
 
-app.post('/api/chat-sends/:id/message-sent', requireSessionOrExtensionKey, (req, res) => {
+app.post('/api/chat-sends/:id/resolve', requireAdmin, (req, res) => {
   try {
     const params = req.params as Record<string, string | undefined>
-    return sendOk(res, markChatSendMessageSent(params.id ?? ''))
+    if (typeof req.body?.wasDelivered !== 'boolean') return sendError(res, 400, 'Hasil pemeriksaan Webchat wajib diisi.')
+    const job = resolveUnconfirmedChatSend(params.id ?? '', req.body.wasDelivered, req.body?.messageSent === true)
+    if (job.status === 'sent' && job.taskType === 'qc') queuePackingFollowup(job.resiNumber)
+    return sendOk(res, job)
   } catch (error) {
-    return sendError(res, 400, error instanceof Error ? error.message : 'Gagal mencatat pesan chat terkirim.')
-  }
-})
-
-app.post('/api/chat-sends/:id/sent', requireSessionOrExtensionKey, (req, res) => {
-  try {
-    const params = req.params as Record<string, string | undefined>
-    return sendOk(res, updateChatSendStatus(params.id ?? '', 'sent'))
-  } catch (error) {
-    return sendError(res, 400, error instanceof Error ? error.message : 'Gagal memperbarui status chat.')
-  }
-})
-
-app.post('/api/chat-sends/:id/failed', requireSessionOrExtensionKey, (req, res) => {
-  try {
-    const params = req.params as Record<string, string | undefined>
-    return sendOk(res, updateChatSendStatus(params.id ?? '', 'failed', typeof req.body?.error === 'string' ? req.body.error : null, { messageSent: req.body?.messageSent === true }))
-  } catch (error) {
-    return sendError(res, 400, error instanceof Error ? error.message : 'Gagal memperbarui status chat.')
-  }
-})
-
-app.post('/api/chat-sends/:id/cancelled', requireSessionOrExtensionKey, (req, res) => {
-  try {
-    const params = req.params as Record<string, string | undefined>
-    return sendOk(res, updateChatSendStatus(params.id ?? '', 'cancelled', typeof req.body?.error === 'string' ? req.body.error : null))
-  } catch (error) {
-    return sendError(res, 400, error instanceof Error ? error.message : 'Gagal melewati chat.')
+    return sendError(res, 409, error instanceof Error ? error.message : 'Gagal menyimpan hasil pemeriksaan Webchat.')
   }
 })
 

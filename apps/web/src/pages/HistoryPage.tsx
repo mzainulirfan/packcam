@@ -14,7 +14,7 @@ import { notify } from '../app/notify'
 import { buildServerFileUrl, deleteServerRecordingApi, openServerSettingsFolderApi, prepareServerRecordingShareFileApi, prepareShopeeChatSendApi, readRecentShopeeOrdersApi, readServerHistoryRecordingsApi, readShopeeChatSendsByRecordingIdsApi, readShopeeOrderByOrderNumberApi, readShopeeOrderByResiApi } from '@pakti/api-client'
 import type { RecordingChatSend, ShopeeOrder } from '@pakti/types'
 import { recordsToCsv, recordsToExcelXml } from '@pakti/shared/exporters'
-import type { LocalRecordingRecord } from '@pakti/shared/recordings'
+import { mapChatSendsByRecordingId, type LocalRecordingRecord } from '@pakti/shared/recordings'
 import type { RecordingRow, WorkTask } from '@pakti/types'
 import { downloadTextFile } from '@pakti/shared'
 import { HistoryDetailDialog } from '../history/HistoryDetailDialog'
@@ -136,7 +136,7 @@ export function HistoryPage() {
       return null
     }
   })
-  const [chatSendByRecordingId, setChatSendByRecordingId] = useState<Map<string, RecordingChatSend>>(new Map())
+  const [chatSends, setChatSends] = useState<RecordingChatSend[]>([])
   const [selectedQueueResi, setSelectedQueueResi] = useState<Set<string>>(() => new Set())
   const [bulkQueueProgress, setBulkQueueProgress] = useState<{ done: number; total: number } | null>(null)
   const [shopeeOrderByResi, setShopeeOrderByResi] = useState<Map<string, ShopeeOrder>>(new Map())
@@ -185,46 +185,32 @@ export function HistoryPage() {
   }, [historyReloadKey])
 
   useEffect(() => {
-    if (recordings.length === 0) {
-      queueMicrotask(() => setChatSendByRecordingId(new Map()))
-      return
-    }
+    if (recordings.length === 0) return
 
     let cancelled = false
+    let latestRequest = 0
+    const ids = recordings.map((record) => record.id)
 
     function refreshChatSends() {
-      const ids = recordings.map((record) => record.id)
+      const request = ++latestRequest
       void readShopeeChatSendsByRecordingIdsApi(ids)
         .then((sends) => {
-          if (cancelled) return
-          const map = new Map<string, RecordingChatSend>()
-          for (const send of sends) {
-            map.set(send.recordingId, send)
-            for (const record of recordings) {
-              if (
-                record.taskType === send.taskType &&
-                record.resiNumber.trim().toLowerCase() === send.resiNumber.trim().toLowerCase()
-              ) {
-                map.set(record.id, send)
-              }
-            }
-          }
-          setChatSendByRecordingId(map)
+          if (!cancelled && request === latestRequest) setChatSends(sends)
         })
-        .catch(() => {
-          if (!cancelled) setChatSendByRecordingId(new Map())
-        })
+        .catch(() => undefined)
     }
 
     refreshChatSends()
 
     const fallbackRefreshTimer = window.setTimeout(refreshChatSends, 3000)
     window.addEventListener('pakti:chat-sends-updated', refreshChatSends)
+    window.addEventListener('focus', refreshChatSends)
 
     return () => {
       cancelled = true
       window.clearTimeout(fallbackRefreshTimer)
       window.removeEventListener('pakti:chat-sends-updated', refreshChatSends)
+      window.removeEventListener('focus', refreshChatSends)
     }
   }, [recordings])
 
@@ -488,9 +474,10 @@ export function HistoryPage() {
   const [detailHistoryTab, setDetailHistoryTab] = useState<'qc' | 'packing'>('qc')
   const previewUrl = previewTarget ? buildServerFileUrl(previewTarget.filePath) : null
   const previewMessage = previewTarget ? `Preview siap untuk ${previewTarget.resiNumber}.` : 'Pilih rekaman untuk preview.'
-  const visibleChatSendByRecordingId = recordings.length === 0
-    ? new Map<string, RecordingChatSend>()
-    : chatSendByRecordingId
+  const visibleChatSendByRecordingId = useMemo(
+    () => mapChatSendsByRecordingId(recordings, chatSends),
+    [recordings, chatSends],
+  )
 
   const exportSummaryLabel = `${filteredRecordings.length} rekaman / ${docStatusFilteredGroups.length} resi`
   const historyMetrics = useMemo(() => {
@@ -515,7 +502,11 @@ export function HistoryPage() {
   const selectedChatStageLabel = selectedRecord?.taskType === 'packing' ? 'Packing' : 'QC'
   const selectedChatActionLabel = preparingChatSendId === selectedRecord?.id
     ? '[Menyiapkan...]'
-    : selectedChatSend?.status === 'sent'
+    : selectedChatSend?.deliveryState === 'unconfirmed'
+      ? '[Periksa Webchat]'
+      : selectedChatSend?.deliveryState === 'sending'
+        ? '[Sedang dikirim]'
+        : selectedChatSend?.status === 'sent'
       ? `[${selectedChatStageLabel} terkirim]`
       : selectedChatSend?.status === 'prepared'
         ? '[Buka Shopee Chat]'
@@ -523,10 +514,14 @@ export function HistoryPage() {
           ? `[Antri ${selectedChatStageLabel}]`
           : selectedChatSend?.status === 'failed' || selectedChatSend?.status === 'cancelled'
             ? '[Siapkan ulang]'
-            : `[Kirim ${selectedChatStageLabel}]`
+            : `[Antrekan ${selectedChatStageLabel}]`
   const selectedChatActionDescription = selectedRecord?.status !== 'completed'
     ? 'Hanya untuk rekaman selesai'
-    : selectedChatSend?.status === 'sent'
+    : selectedChatSend?.deliveryState === 'unconfirmed'
+      ? 'Periksa lampiran di Webchat, lalu catat hasilnya di halaman Shopee.'
+      : selectedChatSend?.deliveryState === 'sending'
+        ? 'Ekstensi sedang memproses lampiran bukti.'
+        : selectedChatSend?.status === 'sent'
       ? `${selectedChatStageLabel} terkirim ke ${selectedChatSend.buyerUsername}`
       : selectedChatSend?.status === 'prepared'
         ? `Siap untuk ${selectedChatSend.buyerUsername}`
@@ -535,7 +530,8 @@ export function HistoryPage() {
           : selectedChatSend?.status === 'failed' || selectedChatSend?.status === 'cancelled'
             ? 'Job sebelumnya gagal/batal'
             : 'Siapkan pesan ke pembeli'
-  const disableSelectedChatAction = preparingChatSendId === selectedRecord?.id || selectedRecord?.status !== 'completed' || selectedChatSend?.status === 'sent' || selectedChatSend?.status === 'pending'
+  const disableSelectedChatAction = preparingChatSendId === selectedRecord?.id || selectedRecord?.status !== 'completed' ||
+    Boolean(selectedChatSend?.deliveryState) || selectedChatSend?.status === 'sent' || selectedChatSend?.status === 'pending'
 
   function handleTaskChange(nextFilter: HistoryTaskFilter) {
     setTaskFilter(nextFilter)
@@ -659,9 +655,9 @@ export function HistoryPage() {
   }
 
   function getQueueEligibility(group: HistoryRecordingGroup) {
-    const chatSend = group.records.map((r) => visibleChatSendByRecordingId.get(r.id)).find(Boolean)
+    const chatSend = visibleChatSendByRecordingId.get(group.latest.id)
     if (group.latest.status !== 'completed') return { eligible: false as const }
-    if (chatSend?.status === 'pending' || chatSend?.status === 'sent') return { eligible: false as const }
+    if (chatSend?.deliveryState || chatSend?.status === 'pending' || chatSend?.status === 'sent') return { eligible: false as const }
     return { eligible: true as const }
   }
 
@@ -688,7 +684,8 @@ export function HistoryPage() {
   }
 
   async function handlePrepareShopeeChat(record: LocalRecordingRecord, shopeeOrder = getShopeeOrderForRecord(record)) {
-    if (preparingChatSendId) {
+    const currentJob = visibleChatSendByRecordingId.get(record.id)
+    if (preparingChatSendId || currentJob?.deliveryState || currentJob?.status === 'sent' || currentJob?.status === 'pending') {
       return
     }
 
@@ -707,8 +704,10 @@ export function HistoryPage() {
           throw error
         }
         job = await prepareShopeeChatSendApi(record.id, null, { buyerUsername, orderNumber: shopeeOrder?.orderNumber ?? null })
-        applyPreparedChatJob(record, job)
+        applyPreparedChatJob(job)
       }
+      if (job.status === 'sent' || job.deliveryState) return
+
       notify.save(
         'Job Shopee Chat siap',
         `Job untuk ${job.buyerUsername} (${job.resiNumber}) siap. Shopee Webchat dibuka — cek tab Webchat yang sudah ada, tidak perlu klik extension lagi (otomatis isi chat).`,
@@ -730,16 +729,15 @@ export function HistoryPage() {
       buyerUsername: shopeeOrder?.buyerUsername ?? null,
       orderNumber: shopeeOrder?.orderNumber ?? null,
     })
-    applyPreparedChatJob(record, job)
+    applyPreparedChatJob(job)
     return job
   }
 
-  function applyPreparedChatJob(record: LocalRecordingRecord, job: RecordingChatSend) {
-    setChatSendByRecordingId((prev) => {
-      const next = new Map(prev)
-      next.set(job.recordingId, job)
-      next.set(record.id, job)
-      return next
+  function applyPreparedChatJob(job: RecordingChatSend) {
+    setChatSends((previous) => {
+      const current = previous.find((entry) => entry.id === job.id)
+      if (current?.status === 'sent' || (current && current.updatedAt > job.updatedAt)) return previous
+      return [job, ...previous.filter((entry) => entry.id !== job.id)]
     })
   }
 
@@ -766,13 +764,13 @@ export function HistoryPage() {
         if (!group) {
           skipped.push(resi)
         } else {
-          const chatSend = group.records.map((r) => visibleChatSendByRecordingId.get(r.id)).find(Boolean)
-          if (group.latest.status !== 'completed' || chatSend?.status === 'pending' || chatSend?.status === 'sent') {
+          if (!getQueueEligibility(group).eligible) {
             skipped.push(resi)
           } else {
             try {
-              await prepareChatSendForRecord(group.latest)
-              ok.push(resi)
+              const job = await prepareChatSendForRecord(group.latest)
+              if (job.status === 'sent' || job.deliveryState) skipped.push(resi)
+              else ok.push(resi)
             } catch (error) {
               const message = error instanceof Error ? error.message : 'Gagal.'
               if (message.includes('Isi username pembeli Shopee')) {
@@ -1038,9 +1036,6 @@ export function HistoryPage() {
                     const isSelected = group.latest.id === selectedRecord?.id
                     const groupChatSend = visibleChatSendByRecordingId.get(group.latest.id) ?? null
                     const queueEligible = getQueueEligibility(group).eligible
-                    const queueStatus = group.records
-                      .map((record) => visibleChatSendByRecordingId.get(record.id))
-                      .find((send) => send?.status === 'sent' || send?.status === 'pending')
                     return (
                       <article
                         key={group.resiNumber}
@@ -1049,7 +1044,7 @@ export function HistoryPage() {
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="flex min-w-0 flex-1 items-start gap-1">
-                            <label className="-m-2 grid h-11 w-11 shrink-0 cursor-pointer place-items-center p-2" onClick={(event) => event.stopPropagation()} title={!queueEligible ? queueStatus?.status === 'sent' ? 'Bukti sudah terkirim' : queueStatus?.status === 'pending' ? 'Bukti sudah dalam antrean' : 'Belum ada rekaman selesai untuk antrean' : `Pilih resi ${group.resiNumber} untuk antrean`}>
+                            <label className="-m-2 grid h-11 w-11 shrink-0 cursor-pointer place-items-center p-2" onClick={(event) => event.stopPropagation()} title={!queueEligible ? groupChatSend?.status === 'sent' ? 'Bukti sudah terkirim' : groupChatSend?.status === 'pending' ? 'Bukti sudah dalam antrean' : 'Belum ada rekaman selesai untuk antrean' : `Pilih resi ${group.resiNumber} untuk antrean`}>
                               <input
                                 type="checkbox"
                                 className="h-5 w-5 rounded border-[#dddddd] accent-[#000000] disabled:cursor-not-allowed disabled:opacity-40"
@@ -1116,7 +1111,7 @@ export function HistoryPage() {
                         <Th className="px-5">Paket</Th>
                         <Th>Operator</Th>
                         <Th>Dokumentasi</Th>
-                        <Th>Pengiriman</Th>
+                        <Th>Kirim bukti</Th>
                         <Th className="px-5 text-right">Status</Th>
                       </tr>
                     </thead>
@@ -1126,9 +1121,6 @@ export function HistoryPage() {
                           const isSelected = group.latest.id === selectedRecord?.id
                           const tableGroupChatSend = visibleChatSendByRecordingId.get(group.latest.id) ?? null
                           const queueEligible = getQueueEligibility(group).eligible
-                          const queueStatus = group.records
-                            .map((record) => visibleChatSendByRecordingId.get(record.id))
-                            .find((send) => send?.status === 'sent' || send?.status === 'pending')
                           return (
                             <tr
                               key={group.resiNumber}
@@ -1143,7 +1135,7 @@ export function HistoryPage() {
                               className={`cursor-pointer outline-none transition-colors ${isSelected ? 'bg-[#f6f5f4]' : 'bg-white hover:bg-[#fbfaf9]'}`}
                             >
                               <Td className="w-[60px] px-2">
-                                <label className="grid h-11 w-11 cursor-pointer place-items-center" onClick={(event) => event.stopPropagation()} title={!queueEligible ? queueStatus?.status === 'sent' ? 'Bukti sudah terkirim' : queueStatus?.status === 'pending' ? 'Bukti sudah dalam antrean' : 'Belum ada rekaman selesai untuk antrean' : `Pilih resi ${group.resiNumber} untuk antrean`}>
+                                <label className="grid h-11 w-11 cursor-pointer place-items-center" onClick={(event) => event.stopPropagation()} title={!queueEligible ? tableGroupChatSend?.status === 'sent' ? 'Bukti sudah terkirim' : tableGroupChatSend?.status === 'pending' ? 'Bukti sudah dalam antrean' : 'Belum ada rekaman selesai untuk antrean' : `Pilih resi ${group.resiNumber} untuk antrean`}>
                                   <input
                                     type="checkbox"
                                     className="h-5 w-5 rounded border-[#dddddd] accent-[#000000] disabled:cursor-not-allowed disabled:opacity-40"
@@ -1175,7 +1167,7 @@ export function HistoryPage() {
                                 </div>
                               </Td>
                               <Td>
-                                <ShippingStatus chatSend={tableGroupChatSend} />
+                                <ShippingStatus chatSend={tableGroupChatSend} taskType={group.latest.taskType} waitingForOrder={group.records.some((record) => record.shopeeWaitingForOrder)} />
                               </Td>
                               <Td className="px-5 py-4">
                                 <div className="flex justify-end" onClick={(event) => event.stopPropagation()}>
@@ -1733,8 +1725,9 @@ function ChatDeliveryStatusAction({
     )
   }
 
-  const disabled = preparing || record.status !== 'completed' || chatSend?.status === 'pending'
-  const label = preparing ? 'Menyiapkan...' : chatSend?.status === 'pending' ? `Antre ${stageLabel}` : `Kirim ${stageLabel}`
+  const disabled = preparing || record.status !== 'completed' || Boolean(chatSend?.deliveryState) || chatSend?.status === 'pending'
+  const label = preparing ? 'Menyiapkan...' : chatSend?.deliveryState === 'unconfirmed' ? 'Periksa Webchat'
+    : chatSend?.deliveryState === 'sending' ? 'Sedang dikirim' : chatSend?.status === 'pending' ? `Antre ${stageLabel}` : `Antrekan ${stageLabel}`
   const title = record.status !== 'completed'
     ? 'Hanya untuk rekaman selesai'
     : chatSend?.status === 'pending'
@@ -1759,18 +1752,29 @@ function ChatDeliveryStatusAction({
   )
 }
 
-function ShippingStatus({ chatSend, compact = false }: { chatSend?: import('@pakti/types').RecordingChatSend | null; compact?: boolean }) {
+function ShippingStatus({ chatSend, taskType, waitingForOrder }: {
+  chatSend?: RecordingChatSend | null
+  taskType: WorkTask
+  waitingForOrder: boolean
+}) {
   if (!chatSend) {
-    return <span className="font-['Inter'] text-[12px] text-[#a39e98]">—</span>
+    return <span className="font-['Inter'] text-[12px] text-[#615d59]">{waitingForOrder ? 'Menunggu order Shopee' : 'Belum diantrekan'}</span>
   }
   const isSent = chatSend.status === 'sent'
-  const stageLabel = chatSend.taskType === 'packing' ? 'Packing' : 'QC'
-  const label = isSent ? `${stageLabel} terkirim` : chatSend.status === 'prepared' ? `${stageLabel} siap kirim` : `${stageLabel} dalam antrean`
-  const dot = isSent ? '✓' : chatSend.status === 'prepared' ? '○' : '○'
+  const stageLabel = taskType === 'packing' ? 'Packing' : 'QC'
+  const statusLabels: Record<RecordingChatSend['status'], string> = {
+    sent: `${stageLabel} terkirim`,
+    prepared: `${stageLabel} siap kirim`,
+    pending: `${stageLabel} dalam antrean`,
+    failed: `${stageLabel} gagal dikirim`,
+    cancelled: `${stageLabel} dibatalkan`,
+  }
+  const label = chatSend.deliveryState === 'unconfirmed' ? 'Perlu verifikasi di Webchat'
+    : chatSend.deliveryState === 'sending' ? 'Sedang dikirim' : statusLabels[chatSend.status]
   return (
-    <span className={`grid gap-0.5 ${compact ? '' : ''}`}>
+    <span className="grid gap-0.5">
       <span className={`inline-flex items-center gap-1 font-['Inter'] text-[12px] font-medium ${isSent ? 'text-[#31302e]' : 'text-[#92400e]'}`}>
-        <span className="text-[11px]">{dot}</span> {label}
+        <span className="text-[11px]">{isSent ? '✓' : '○'}</span> {label}
       </span>
       {chatSend.buyerUsername ? <span className="font-['Inter'] text-[11px] font-normal text-[#a39e98]">@{chatSend.buyerUsername}</span> : null}
     </span>

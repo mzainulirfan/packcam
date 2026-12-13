@@ -7,89 +7,106 @@
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
-    <main class="popup-shell">
-      <header class="popup-header">
-        <div>
-          <p class="eyebrow">Pakti Extension</p>
-          <h1>Shopee Webchat</h1>
+    <main class="popup">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"><span></span></span>
+          <div>
+            <h1>Pakti</h1>
+            <p>Shopee Sync</p>
+          </div>
         </div>
-        <span class="badge" id="pageModeBadge">mengecek...</span>
+        <button id="settingsButton" type="button" class="button subtle" aria-haspopup="dialog">Pengaturan</button>
       </header>
 
-      <p class="muted">Sinkron order dan proses chat Shopee hanya melalui tab Webchat.</p>
+      <nav class="routes" aria-label="Halaman Shopee">
+        <button id="openOrderPageButton" type="button" data-route="toship">Siap Dikirim</button>
+        <button id="openShippingPageButton" type="button" data-route="shipping">Pesanan Dikirim</button>
+        <button id="openWebchatButton" type="button" data-route="webchat">Webchat</button>
+      </nav>
 
-      <section class="panel compact">
-        <div class="status-grid">
+      <div class="workspace">
+        <div class="tab-context">
+          <span class="tab-dot" id="pageModeBadge" aria-hidden="true"></span>
           <span>Tab aktif</span>
-          <strong id="pageModeText">mengecek...</strong>
+          <strong id="pageModeText">Memeriksa tab…</strong>
         </div>
-      </section>
 
-      <details class="panel" id="configPanel">
-        <summary class="panel-head">
-          <h2>Konfigurasi</h2>
-          <span class="hint" id="configHint">tersimpan</span>
-        </summary>
-        <div class="panel-body">
-        <label>
-          API Base URL
-          <input id="apiBaseUrl" type="url" placeholder="https://api-pakti.zakado.id" />
-        </label>
+        <section class="surface" id="webchatPanel" aria-labelledby="webchatTitle" hidden>
+          <div class="section-head">
+            <div>
+              <h2 id="webchatTitle">Antrean bukti</h2>
+              <p>Webchat memproses antrean saat tab terbuka.</p>
+            </div>
+            <output id="queueCount" class="queue-count" aria-live="polite" hidden></output>
+          </div>
+          <p id="queueEmpty" class="empty-state">Memuat antrean…</p>
+          <fieldset id="chatJobList" class="job-list" hidden>
+            <legend class="sr-only">Pilih bukti untuk dikirim</legend>
+            <div id="chatJobOptions" class="job-options"></div>
+          </fieldset>
+          <div class="action-row">
+            <button id="loadChatJobsButton" type="button" class="button secondary">Muat ulang</button>
+            <button id="prepareChatButton" type="button" class="button primary" disabled>Kirim pilihan</button>
+          </div>
+        </section>
 
-        <label>
-          Extension API Key
-          <span class="input-row">
-            <input id="apiKey" type="password" placeholder="SHOPEE_EXTENSION_API_KEY" />
-            <button id="toggleKeyButton" type="button" class="secondary icon" aria-label="Tampilkan API key">👁</button>
-          </span>
-        </label>
+        <section class="surface" id="orderPanel" aria-labelledby="orderTitle" hidden>
+          <div class="section-head">
+            <div>
+              <h2 id="orderTitle">Sinkron pesanan</h2>
+              <p id="orderDescription"></p>
+            </div>
+          </div>
+          <button id="syncButton" type="button" class="button primary" hidden>Sinkron pesanan</button>
+          <button id="prepareShippingChatsButton" type="button" class="button primary" hidden>Antrekan chat pengiriman</button>
+        </section>
 
-        <button id="saveButton" type="button" class="secondary">Simpan konfigurasi</button>
-        </div>
-      </details>
+        <section class="surface start-panel" id="startPanel" aria-labelledby="startTitle">
+          <h2 id="startTitle">Pilih halaman Shopee</h2>
+          <p id="startDescription">Gunakan navigasi di atas untuk sinkron pesanan atau membuka Webchat.</p>
+        </section>
 
-      <section class="panel" id="orderPanel">
-        <div class="panel-head">
-          <h2>Order Shopee</h2>
-          <span class="hint">halaman seller</span>
+        <div id="statusPanel" class="feedback" role="status" aria-live="polite" hidden>
+          <span class="feedback-dot" aria-hidden="true"></span>
+          <p id="statusText"></p>
         </div>
-        <div class="actions single">
-          <button id="syncButton" type="button">Sync order Siap Dikirim</button>
-          <button id="openOrderPageButton" type="button" class="secondary">Buka halaman Siap Dikirim</button>
-          <button id="prepareShippingChatsButton" type="button" class="secondary">Siapkan shipping chat</button>
-          <button id="openShippingPageButton" type="button" class="secondary">Buka Pesanan Dikirim</button>
-        </div>
-      </section>
 
-      <section class="panel" id="webchatPanel">
-        <div class="panel-head">
-          <h2>Webchat</h2>
-          <span class="hint">/new-webchat</span>
-        </div>
-        <div class="actions single">
-          <button id="openWebchatButton" type="button" class="secondary">Buka Shopee Webchat</button>
-          <button id="autoPrepareButton" type="button" class="secondary">Siapkan video hari ini</button>
-          <button id="loadChatJobsButton" type="button" class="secondary">Muat antrean chat</button>
-          <label>
-            Antrean chat menunggu
-            <select id="chatJobSelect" disabled>
-              <option value="">Belum ada job dimuat</option>
-            </select>
-          </label>
-          <button id="prepareChatButton" type="button">Kirim chat terpilih</button>
-          <button id="reloadTabButton" type="button" class="secondary">Reload tab Shopee</button>
-          <button id="retryFailedButton" type="button" class="secondary">Coba lagi yang gagal</button>
-        </div>
-      </section>
-
-      <section class="panel preview" aria-live="polite">
-        <div class="panel-head">
-          <h2>Status</h2>
-          <span class="hint">log terakhir</span>
-        </div>
-        <pre id="statusText">Siap.</pre>
-      </section>
+        <details class="tools" id="toolsPanel" hidden>
+          <summary>Alat operasional</summary>
+          <div class="tool-actions">
+            <button id="autoPrepareButton" type="button" class="button subtle" hidden>Siapkan bukti hari ini</button>
+            <button id="retryFailedButton" type="button" class="button subtle" hidden>Coba ulang yang gagal</button>
+            <button id="reloadTabButton" type="button" class="button subtle">Muat ulang tab Shopee</button>
+          </div>
+        </details>
+      </div>
     </main>
+
+    <dialog id="configPanel" aria-labelledby="settingsTitle">
+      <form id="configForm">
+        <div class="dialog-head">
+          <div>
+            <h2 id="settingsTitle">Pengaturan koneksi</h2>
+            <p id="configHint"></p>
+          </div>
+          <button id="closeSettingsButton" type="button" class="button subtle close-button" aria-label="Tutup pengaturan">×</button>
+        </div>
+        <label class="field">
+          <span>Alamat API Pakti</span>
+          <input id="apiBaseUrl" type="url" required placeholder="https://api-pakti.zakado.id" spellcheck="false" />
+        </label>
+        <div class="field">
+          <label for="apiKey">Kunci API extension</label>
+          <div class="input-row">
+            <input id="apiKey" type="password" autocomplete="off" spellcheck="false" />
+            <button id="toggleKeyButton" type="button" class="button secondary" aria-controls="apiKey" aria-pressed="false">Tampilkan</button>
+          </div>
+        </div>
+        <p id="settingsError" class="settings-error" role="alert" hidden></p>
+        <button id="saveButton" type="submit" class="button primary">Simpan pengaturan</button>
+      </form>
+    </dialog>
 
     <script src="popup.js"></script>
   </body>

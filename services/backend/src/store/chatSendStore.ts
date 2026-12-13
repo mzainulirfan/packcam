@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { ChatSendStatus, RecordingChatSend } from '@pakti/types'
 
 import { ensureServerStorage, getDb } from '../db'
-import { appendFileAccessToken } from '../fileAccess'
+import { appendFileAccessToken, normalizeFileAccessPath } from '../fileAccess'
 import { broadcastBackendEvent } from '../realtime'
 
 type ChatSendRow = {
@@ -20,6 +20,10 @@ type ChatSendRow = {
   message_template: string | null
   error_message: string | null
   message_sent_at: string | null
+  claim_token: string | null
+  claim_expires_at: string | null
+  sending_attachment_path: string | null
+  confirmed_attachment_paths: string | null
   prepared_at: string | null
   sent_at: string | null
   created_at: string
@@ -79,6 +83,22 @@ function makeId(prefix: string) {
 }
 
 const MAX_FAILED_ATTEMPTS = 3
+const EXHAUSTED_PENDING_SQL = "status = 'pending' AND attempts >= ?"
+const CLAIM_DURATION_MS = 10 * 60_000
+const FROZEN_JOB_SQL = `(recording_chat_sends.status = 'sent' OR recording_chat_sends.sent_at IS NOT NULL
+  OR COALESCE(recording_chat_sends.claim_expires_at, '') > @timestamp
+  OR recording_chat_sends.sending_attachment_path IS NOT NULL OR recording_chat_sends.confirmed_attachment_paths IS NOT NULL
+  OR recording_chat_sends.message_sent_at IS NOT NULL)`
+const UNCONFIRMED_JOB_SQL = `(status <> 'sent' AND COALESCE(claim_expires_at, '') <= ?
+  AND (sending_attachment_path IS NOT NULL OR sent_at IS NOT NULL
+    OR (message_sent_at IS NOT NULL AND confirmed_attachment_paths IS NULL)))`
+const CLAIMABLE_JOB_SQL = `status IN ('pending', 'failed', 'prepared')
+  AND attempts < @maxAttempts
+  AND sent_at IS NULL
+  AND COALESCE(claim_expires_at, '') <= @timestamp
+  AND sending_attachment_path IS NULL
+  AND (message_sent_at IS NULL OR confirmed_attachment_paths IS NOT NULL)
+  AND EXISTS (SELECT 1 FROM recordings WHERE id = recording_chat_sends.recording_id AND status = 'completed')`
 
 function normalizeOptionalString(value: unknown) {
   return typeof value === 'string' && value.trim() ? value.trim() : null
@@ -142,18 +162,25 @@ function withAttachmentUrls(attachments: ChatSendAttachment[], apiBaseUrl: strin
   })
 }
 
+function confirmedPaths(row: ChatSendRow): string[] {
+  return row.confirmed_attachment_paths ? JSON.parse(row.confirmed_attachment_paths) as string[] : []
+}
+
 function getLocalTodayDateString() {
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = String(now.getMonth() + 1).padStart(2, '0')
-  const day = String(now.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date())
 }
 
 function mapChatSend(row: ChatSendRow, apiBaseUrl = ''): RecordingChatSend {
   const normalizedFilePath = row.video_file_path.startsWith('/') ? row.video_file_path : `/${row.video_file_path}`
   const attachments = parseAttachments(row.attachment_file_paths, row.video_file_path)
   const videoUrl = apiBaseUrl ? `${apiBaseUrl.replace(/\/+$/, '')}/files${normalizedFilePath}` : undefined
+  const exhausted = row.status === 'pending' && row.attempts >= MAX_FAILED_ATTEMPTS
+  const sending = Boolean(row.claim_expires_at && row.claim_expires_at > nowIso())
+  const unconfirmed = !sending && row.status !== 'sent' && Boolean(
+    row.sending_attachment_path || row.sent_at || (row.message_sent_at && !row.confirmed_attachment_paths),
+  )
 
   return {
     id: row.id,
@@ -165,11 +192,15 @@ function mapChatSend(row: ChatSendRow, apiBaseUrl = ''): RecordingChatSend {
     videoFilePath: row.video_file_path,
     videoUrl: videoUrl ? appendFileAccessToken(videoUrl, row.video_file_path) : undefined,
     attachments: withAttachmentUrls(attachments, apiBaseUrl),
-    status: row.status,
+    status: exhausted || unconfirmed ? 'failed' : row.status,
     attempts: row.attempts,
     messageTemplate: row.message_template,
-    errorMessage: row.error_message,
+    errorMessage: row.error_message ?? (unconfirmed ? 'Periksa Webchat sebelum mengirim ulang.'
+      : exhausted ? 'Batas percobaan tercapai. Klik Retry untuk mengantrekan lagi.' : null),
     messageSentAt: row.message_sent_at,
+    deliveryState: sending ? 'sending' : unconfirmed ? 'unconfirmed' : undefined,
+    confirmedAttachmentPaths: row.status === 'sent' ? attachments.map((attachment) => attachment.filePath) : confirmedPaths(row),
+    unconfirmedAttachmentPath: unconfirmed ? row.sending_attachment_path : null,
     preparedAt: row.prepared_at,
     sentAt: row.sent_at,
     createdAt: row.created_at,
@@ -216,7 +247,7 @@ function getChatSendRow(id: string) {
   return db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, claim_token, claim_expires_at, sending_attachment_path, confirmed_attachment_paths, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
        WHERE id = ?
        LIMIT 1`,
@@ -228,7 +259,7 @@ function getChatSendForRecording(recordingId: string, buyerUsername: string) {
   return db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, claim_token, claim_expires_at, sending_attachment_path, confirmed_attachment_paths, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
        WHERE recording_id = ? AND lower(buyer_username) = lower(?)
        LIMIT 1`,
@@ -244,9 +275,8 @@ export function prepareRecordingChatSend(input: {
   fallbackOrderNumber?: string | null
   messageTemplate?: string | null
   /**
-   * Saat true, job QC yang sudah `prepared` tetap `prepared` ketika foto/video
-   * packing menyusul sebagai lampiran pesan pertama. Jika QC sudah `sent`, job
-   * packing terpisah dibuat oleh `preparePackingFollowupRecordingChatSend`.
+   * Pertahankan status dan percobaan saat antrean otomatis memperbarui lampiran.
+   * Jika QC sudah `sent`, bukti packing yang menyusul memakai job terpisah.
    */
   keepStatus?: boolean
 }) {
@@ -280,7 +310,6 @@ export function prepareRecordingChatSend(input: {
 
   const timestamp = nowIso()
   const id = makeId('chatsend')
-  const keepStatusFlag = input.keepStatus === true ? 1 : 0
   const attachments = (input.attachments?.length ? input.attachments : [{ filePath: videoFilePath, fileName: fileNameFromPath(videoFilePath), mimeType: 'video/mp4' }])
     .map((attachment) => normalizeAttachment(attachment))
   const defaultMessageTemplate = recording.task_type === 'packing'
@@ -292,49 +321,56 @@ export function prepareRecordingChatSend(input: {
   db().prepare(
     `INSERT INTO recording_chat_sends (
        id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path, attachment_file_paths,
-       status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NULL, ?, ?)
+       status, message_template, created_at, updated_at
+      ) VALUES (
+       @id, @recordingId, @orderId, @resiNumber, @orderNumber, @buyerUsername, @taskType, @videoFilePath, @attachments,
+       'pending', @messageTemplate, @timestamp, @timestamp
+      )
      ON CONFLICT(recording_id, buyer_username) DO UPDATE SET
        order_id = excluded.order_id,
        resi_number = excluded.resi_number,
        order_number = excluded.order_number,
-        task_type = excluded.task_type,
-        video_file_path = excluded.video_file_path,
-        attachment_file_paths = excluded.attachment_file_paths,
+       task_type = excluded.task_type,
+       video_file_path = excluded.video_file_path,
+       attachment_file_paths = excluded.attachment_file_paths,
        status = CASE
-         WHEN recording_chat_sends.status = 'sent' THEN 'sent'
-         WHEN recording_chat_sends.status = 'prepared' AND ? = 1 THEN 'prepared'
+         WHEN recording_chat_sends.status = 'sent' OR @keepStatus = 1 THEN recording_chat_sends.status
          ELSE 'pending'
        END,
+       attempts = CASE
+         WHEN recording_chat_sends.status = 'sent' OR @keepStatus = 1 THEN recording_chat_sends.attempts
+         ELSE 0
+       END,
        message_template = excluded.message_template,
-       error_message = NULL,
-       prepared_at = CASE
-         WHEN recording_chat_sends.status = 'sent' THEN recording_chat_sends.prepared_at
-         WHEN recording_chat_sends.status = 'prepared' AND ? = 1 THEN recording_chat_sends.prepared_at
+       error_message = CASE
+         WHEN @keepStatus = 1 THEN recording_chat_sends.error_message
          ELSE NULL
        END,
-       updated_at = excluded.updated_at`,
-  ).run(
+       prepared_at = CASE
+         WHEN recording_chat_sends.status = 'sent' OR @keepStatus = 1 THEN recording_chat_sends.prepared_at
+         ELSE NULL
+       END,
+       updated_at = excluded.updated_at
+       WHERE NOT ${FROZEN_JOB_SQL}`,
+  ).run({
     id,
-    recording.id,
-    order?.id ?? null,
-    recording.resi_number,
+    recordingId: recording.id,
+    orderId: order?.id ?? null,
+    resiNumber: recording.resi_number,
     orderNumber,
     buyerUsername,
-    recording.task_type,
+    taskType: recording.task_type,
     videoFilePath,
-    JSON.stringify(attachments),
+    attachments: JSON.stringify(attachments),
     messageTemplate,
     timestamp,
-    timestamp,
-    keepStatusFlag,
-    keepStatusFlag,
-  )
+    keepStatus: input.keepStatus === true ? 1 : 0,
+  })
 
   const row = db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, claim_token, claim_expires_at, sending_attachment_path, confirmed_attachment_paths, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
        WHERE recording_id = ? AND buyer_username = ?
        LIMIT 1`,
@@ -378,13 +414,14 @@ function findLatestCompletedPackingProofForResi(resiNumber: string) {
 async function preparePackingFollowupRecordingChatSend(input: {
   recording: RecordingForChatSend
   qcVideo: RecordingForChatSend
+  keepStatus?: boolean
   prepareShareFile: (recordingId: string) => Promise<ChatSendShareFile>
 }) {
   const qcOrder = getOrderForChatSend(input.qcVideo)
   const savedQcJob = db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, claim_token, claim_expires_at, sending_attachment_path, confirmed_attachment_paths, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
        WHERE recording_id = ? AND task_type = 'qc'
        ORDER BY updated_at DESC
@@ -401,23 +438,21 @@ async function preparePackingFollowupRecordingChatSend(input: {
     throw new Error('Video QC harus terkirim sebelum bukti packing dikirim menyusul.')
   }
 
-  const existingFollowup = db()
-    .prepare(
-      `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
-       FROM recording_chat_sends
-       WHERE lower(resi_number) = lower(?)
-         AND lower(buyer_username) = lower(?)
-         AND task_type = 'packing'
-       ORDER BY updated_at DESC
-       LIMIT 1`,
-    )
-    .get(input.recording.resi_number, buyerUsername) as ChatSendRow | undefined
+  const existingFollowup = getChatSendForRecording(input.recording.id, buyerUsername)
   if (existingFollowup) {
-    return mapChatSend(existingFollowup)
+    const job = mapChatSend(existingFollowup)
+    return !input.keepStatus && (job.status === 'failed' || job.status === 'cancelled')
+      ? retryChatSend(job.id)
+      : job
   }
 
   const packingFile = normalizeAttachment(await input.prepareShareFile(input.recording.id))
+  const packingPath = normalizeFileAccessPath(packingFile.filePath)
+  const sentAttachments = parseAttachments(qcJob.attachment_file_paths, qcJob.video_file_path)
+  if (sentAttachments.some((attachment) => normalizeFileAccessPath(attachment.filePath) === packingPath)) {
+    return mapChatSend(qcJob)
+  }
+
   const mediaLabel = input.recording.media_type === 'photo' ? 'foto' : 'video'
   const orderNumber = normalizeOptionalString(qcOrder?.order_number) ?? input.recording.order_number
 
@@ -428,6 +463,7 @@ async function preparePackingFollowupRecordingChatSend(input: {
     fallbackBuyerUsername: buyerUsername,
     fallbackOrderNumber: orderNumber,
     messageTemplate: `Halo kak ${buyerUsername}, sebagai pelengkap kami kirim ${mediaLabel} dokumentasi packing untuk pesanan ${orderNumber ?? '-'} resi ${input.recording.resi_number}.`,
+    keepStatus: input.keepStatus,
   })
 }
 
@@ -471,6 +507,7 @@ export async function prepareBundledRecordingChatSend(input: {
       return preparePackingFollowupRecordingChatSend({
         recording: source,
         qcVideo,
+        keepStatus: input.keepStatus,
         prepareShareFile: input.prepareShareFile,
       })
     }
@@ -513,6 +550,7 @@ export async function prepareReadyRecordingChatSendsForToday(input: {
                 WHERE lower(cs.resi_number) = lower(r.resi_number)
                   AND lower(cs.buyer_username) = lower(o.buyer_username)
                   AND cs.task_type = 'qc'
+                  AND EXISTS (SELECT 1 FROM recordings AS proof WHERE proof.id = cs.recording_id AND proof.status = 'completed')
                 ORDER BY cs.updated_at DESC
                 LIMIT 1
               ) AS qc_chat_status,
@@ -521,7 +559,7 @@ export async function prepareReadyRecordingChatSendsForToday(input: {
                 FROM recording_chat_sends cs
                 WHERE lower(cs.resi_number) = lower(r.resi_number)
                   AND lower(cs.buyer_username) = lower(o.buyer_username)
-                  AND cs.task_type = 'packing'
+                  AND cs.task_type = 'packing' AND cs.recording_id = r.id
                 ORDER BY cs.updated_at DESC
                 LIMIT 1
               ) AS packing_chat_status
@@ -575,7 +613,10 @@ export async function prepareReadyRecordingChatSendsForToday(input: {
     }
 
     try {
-      result.created.push(await prepareBundledRecordingChatSend({ recordingId: recording.id, prepareShareFile: input.prepareShareFile }))
+      const job = await prepareBundledRecordingChatSend({ recordingId: recording.id, keepStatus: true, prepareShareFile: input.prepareShareFile })
+      if (job.status === 'sent') {
+        result.skipped.push({ recordingId: recording.id, resiNumber: recording.resi_number, reason: 'Bukti sudah terkirim.' })
+      } else result.created.push(job)
       handledResis.add(resiKey)
     } catch (error) {
       result.failed.push({
@@ -593,16 +634,173 @@ export function listPendingChatSends(apiBaseUrl = '') {
   const rows = db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, claim_token, claim_expires_at, sending_attachment_path, confirmed_attachment_paths, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
-       WHERE status IN ('pending', 'failed')
-         AND attempts < ?
+        WHERE ${CLAIMABLE_JOB_SQL}
        ORDER BY updated_at ASC
        LIMIT 50`,
     )
-    .all(MAX_FAILED_ATTEMPTS) as ChatSendRow[]
+    .all({ timestamp: nowIso(), maxAttempts: MAX_FAILED_ATTEMPTS }) as ChatSendRow[]
 
   return rows.map((row) => mapChatSend(row, apiBaseUrl))
+}
+
+export function claimChatSend(apiBaseUrl: string, requestedId?: string | null) {
+  const timestamp = nowIso()
+  const token = randomUUID()
+  const row = db().prepare<ChatSendRow>(`
+    UPDATE recording_chat_sends
+    SET claim_token = @token, claim_expires_at = @expires, updated_at = @timestamp
+    WHERE id = (
+      SELECT id FROM recording_chat_sends
+      WHERE (@requestedId IS NULL OR id = @requestedId)
+        AND ${CLAIMABLE_JOB_SQL}
+        AND NOT EXISTS (
+          SELECT 1 FROM recording_chat_sends AS running
+          WHERE lower(running.buyer_username) = lower(recording_chat_sends.buyer_username)
+            AND running.claim_expires_at > @timestamp
+        )
+      ORDER BY updated_at ASC LIMIT 1
+    )
+    RETURNING *
+  `).get({
+    timestamp, token, expires: new Date(Date.now() + CLAIM_DURATION_MS).toISOString(),
+    requestedId: requestedId?.trim() || null, maxAttempts: MAX_FAILED_ATTEMPTS,
+  })
+  if (!row) return null
+  broadcastBackendEvent('chat-sends-updated', { id: row.id })
+  return { ...mapChatSend(row, apiBaseUrl), claimToken: token }
+}
+
+export function updateClaimedChatSend(input: {
+  id: string
+  token: string
+  action: 'start' | 'confirm' | 'sent' | 'failed' | 'cancelled'
+  filePath?: string | null
+  messageSent?: boolean
+  error?: string | null
+}) {
+  const timestamp = nowIso()
+  const row = getChatSendRow(input.id)
+  if (!row || row.claim_token !== input.token || !row.claim_expires_at || row.claim_expires_at <= timestamp || row.status === 'sent' || row.status === 'cancelled') {
+    throw new Error('Klaim job sudah tidak aktif.')
+  }
+
+  const paths = parseAttachments(row.attachment_file_paths, row.video_file_path).map((file) => file.filePath)
+  const confirmed = confirmedPaths(row)
+  let sendingAttachmentPath = row.sending_attachment_path
+  let messageSentAt = row.message_sent_at
+  let status: ChatSendStatus = row.status
+  let attempts = row.attempts
+  let claimToken: string | null = input.token
+  let errorMessage: string | null = null
+  const filePath = input.filePath ?? ''
+
+  if (input.action === 'start') {
+    if (sendingAttachmentPath || !paths.includes(filePath) || confirmed.includes(filePath)) {
+      throw new Error('Lampiran tidak tersedia untuk pengiriman.')
+    }
+    sendingAttachmentPath = filePath
+  } else if (input.action === 'confirm') {
+    if (sendingAttachmentPath !== filePath) throw new Error('Lampiran tidak cocok dengan pengiriman berjalan.')
+    confirmed.push(filePath)
+    sendingAttachmentPath = null
+    if (input.messageSent) messageSentAt ??= timestamp
+  } else {
+    if (input.action === 'sent' && (sendingAttachmentPath || paths.some((path) => !confirmed.includes(path)))) {
+      throw new Error('Masih ada lampiran yang belum terkonfirmasi.')
+    }
+    status = input.action
+    claimToken = null
+    if (status === 'failed') attempts += 1
+    errorMessage = normalizeOptionalString(input.error)
+  }
+
+  const updated = db().prepare<ChatSendRow>(`
+    UPDATE recording_chat_sends
+    SET status = @status, attempts = @attempts, claim_token = @claimToken,
+        claim_expires_at = @expires, sending_attachment_path = @sendingAttachmentPath,
+        confirmed_attachment_paths = @confirmed, message_sent_at = @messageSentAt,
+        error_message = @errorMessage, updated_at = @timestamp,
+        prepared_at = CASE WHEN @status = 'sent' THEN COALESCE(prepared_at, @timestamp) ELSE prepared_at END,
+        sent_at = CASE WHEN @status = 'sent' THEN @timestamp ELSE sent_at END
+    WHERE id = @id AND claim_token = @token AND claim_expires_at > @timestamp
+      AND status <> 'sent' AND status <> 'cancelled'
+      AND sending_attachment_path IS @previousAttachment
+    RETURNING *
+  `).get({
+    id: row.id, token: input.token, timestamp, status, attempts, claimToken, sendingAttachmentPath,
+    expires: claimToken ? new Date(Date.now() + CLAIM_DURATION_MS).toISOString() : null,
+    confirmed: confirmed.length ? JSON.stringify(confirmed) : null, messageSentAt, errorMessage,
+    previousAttachment: row.sending_attachment_path,
+  })
+  if (!updated) throw new Error('Klaim job sudah berubah.')
+  broadcastBackendEvent('chat-sends-updated', { id: updated.id, status: updated.status })
+  return mapChatSend(updated)
+}
+
+export function resolveUnconfirmedChatSend(id: string, wasDelivered: boolean, messageSent: boolean) {
+  const timestamp = nowIso()
+  const row = getChatSendRow(id)
+  if (!row || mapChatSend(row).deliveryState !== 'unconfirmed') throw new Error('Job tidak menunggu konfirmasi.')
+  const paths = parseAttachments(row.attachment_file_paths, row.video_file_path).map((file) => file.filePath)
+  const confirmed = confirmedPaths(row)
+  if (wasDelivered) confirmed.push(...(row.sending_attachment_path ? [row.sending_attachment_path] : paths))
+  const sent = paths.every((path) => confirmed.includes(path))
+  const updated = db().prepare<ChatSendRow>(`
+    UPDATE recording_chat_sends
+    SET status = @status, attempts = 0, sending_attachment_path = NULL, claim_token = NULL,
+      claim_expires_at = NULL, confirmed_attachment_paths = @confirmed, message_sent_at = @messageSentAt,
+      error_message = NULL, sent_at = @sentAt, updated_at = @timestamp
+    WHERE id = @id AND status <> 'sent' AND COALESCE(claim_expires_at, '') <= @timestamp
+      AND sending_attachment_path IS @previousAttachment
+      AND (sending_attachment_path IS NOT NULL OR sent_at IS NOT NULL OR (message_sent_at IS NOT NULL AND confirmed_attachment_paths IS NULL))
+    RETURNING *
+  `).get({
+    id: row.id, status: sent ? 'sent' : 'pending', timestamp, sentAt: sent ? timestamp : null,
+    confirmed: JSON.stringify([...new Set(confirmed)]),
+    messageSentAt: row.message_sent_at ?? (messageSent || sent ? timestamp : null),
+    previousAttachment: row.sending_attachment_path,
+  })
+  if (!updated) throw new Error('Status job sudah berubah.')
+  broadcastBackendEvent('chat-sends-updated', { id: updated.id, status: updated.status })
+  return mapChatSend(updated)
+}
+
+/** Called inside the transaction that retires one or more proof recordings. */
+export function retireChatSendsForRecording(recordingId: string, filePaths: string[]) {
+  const timestamp = nowIso()
+  const normalized = new Set(filePaths.map(normalizeFileAccessPath))
+  const jobs = db().prepare<ChatSendRow>(`
+    SELECT * FROM recording_chat_sends
+    WHERE status IN ('pending', 'prepared', 'failed')
+      AND (recording_id = @recordingId OR EXISTS (
+        SELECT 1 FROM json_each(CASE WHEN json_valid(attachment_file_paths) THEN attachment_file_paths ELSE '[]' END)
+        WHERE ltrim(replace(CASE WHEN type = 'object' THEN json_extract(value, '$.filePath') END, char(92), '/'), '/')
+          IN (SELECT value FROM json_each(@filePaths))
+      ))
+  `).all({ recordingId, filePaths: JSON.stringify([...normalized]) })
+  for (const job of jobs) {
+    const state = mapChatSend(job).deliveryState
+    if (state) throw new Error('Selesaikan pemeriksaan kirim bukti ini di Webchat sebelum mengganti atau menghapus rekamannya.')
+    if (job.recording_id === recordingId) {
+      db().prepare(`
+        UPDATE recording_chat_sends SET status = 'cancelled', claim_token = NULL, claim_expires_at = NULL,
+          error_message = 'Bukti diganti atau dihapus.', updated_at = ?
+        WHERE id = ?
+      `).run(timestamp, job.id)
+      continue
+    }
+    const confirmed = new Set(confirmedPaths(job).map(normalizeFileAccessPath))
+    const attachments = parseAttachments(job.attachment_file_paths, job.video_file_path).filter((file) => {
+      const filePath = normalizeFileAccessPath(file.filePath)
+      return !normalized.has(filePath) || confirmed.has(filePath)
+    })
+    db().prepare(`
+      UPDATE recording_chat_sends SET attachment_file_paths = ?, claim_token = NULL, claim_expires_at = NULL, updated_at = ?
+      WHERE id = ?
+    `).run(JSON.stringify(attachments), timestamp, job.id)
+  }
 }
 
 export function listRecentChatSends(limit = 20, apiBaseUrl = '') {
@@ -610,7 +808,7 @@ export function listRecentChatSends(limit = 20, apiBaseUrl = '') {
   const rows = db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, claim_token, claim_expires_at, sending_attachment_path, confirmed_attachment_paths, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
        ORDER BY updated_at DESC
        LIMIT ?`,
@@ -630,7 +828,7 @@ export function listChatSendsByRecordingIds(recordingIds: string[], apiBaseUrl =
   const rows = db()
     .prepare(
       `SELECT id, recording_id, order_id, resi_number, order_number, buyer_username, task_type, video_file_path,
-              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, prepared_at, sent_at, created_at, updated_at
+              attachment_file_paths, status, attempts, message_template, error_message, message_sent_at, claim_token, claim_expires_at, sending_attachment_path, confirmed_attachment_paths, prepared_at, sent_at, created_at, updated_at
        FROM recording_chat_sends
         WHERE recording_id IN (${placeholders})
            OR lower(resi_number) IN (
@@ -648,16 +846,23 @@ export function getChatSendStats() {
   const rows = db()
     .prepare(
       `SELECT status, COUNT(*) AS count
-       FROM recording_chat_sends
+       FROM (
+         SELECT CASE WHEN (${EXHAUSTED_PENDING_SQL}) OR ${UNCONFIRMED_JOB_SQL} THEN 'failed' ELSE status END AS status
+         FROM recording_chat_sends
+       )
        GROUP BY status`,
     )
-    .all() as Array<{ status: ChatSendStatus; count: number }>
+    .all(MAX_FAILED_ATTEMPTS, nowIso()) as Array<{ status: ChatSendStatus; count: number }>
   const sentToday = db()
     .prepare(`SELECT COUNT(*) AS count FROM recording_chat_sends WHERE status = 'sent' AND date(sent_at, 'localtime') = date('now', 'localtime')`)
     .get() as { count: number }
   const failedToday = db()
-    .prepare(`SELECT COUNT(*) AS count FROM recording_chat_sends WHERE status IN ('failed', 'cancelled') AND date(updated_at, 'localtime') = date('now', 'localtime')`)
-    .get() as { count: number }
+    .prepare(
+      `SELECT COUNT(*) AS count FROM recording_chat_sends
+       WHERE (status IN ('failed', 'cancelled') OR (${EXHAUSTED_PENDING_SQL}) OR ${UNCONFIRMED_JOB_SQL})
+         AND date(updated_at, 'localtime') = date('now', 'localtime')`,
+    )
+    .get(MAX_FAILED_ATTEMPTS, nowIso()) as { count: number }
   const latest = db()
     .prepare(`SELECT updated_at FROM recording_chat_sends ORDER BY updated_at DESC LIMIT 1`)
     .get() as { updated_at: string } | undefined
@@ -675,34 +880,6 @@ export function getChatSendStats() {
   }
 }
 
-export function markChatSendMessageSent(id: string) {
-  const row = getChatSendRow(id)
-  if (!row) {
-    throw new Error('Job kirim chat tidak ditemukan.')
-  }
-  if (row.status === 'cancelled') {
-    throw new Error('Job kirim chat sudah dibatalkan.')
-  }
-  if (row.status === 'sent') {
-    return mapChatSend(row)
-  }
-
-  const timestamp = nowIso()
-  db().prepare(
-    `UPDATE recording_chat_sends
-     SET message_sent_at = COALESCE(message_sent_at, ?), updated_at = ?
-     WHERE id = ?`,
-  ).run(timestamp, timestamp, id)
-
-  const updated = getChatSendRow(id)
-  if (!updated) {
-    throw new Error('Job kirim chat tidak ditemukan.')
-  }
-
-  broadcastBackendEvent('chat-sends-updated', { id: updated.id, status: updated.status })
-  return mapChatSend(updated)
-}
-
 export function updateChatSendStatus(
   id: string,
   status: Exclude<ChatSendStatus, 'pending'>,
@@ -713,6 +890,8 @@ export function updateChatSendStatus(
   if (!row) {
     throw new Error('Job kirim chat tidak ditemukan.')
   }
+  if (row.status === 'sent') return mapChatSend(row)
+  if (row.claim_token || row.sending_attachment_path) throw new Error('Job harus diperbarui oleh worker yang memiliki klaim.')
 
   const timestamp = nowIso()
   const nextAttempts = status === 'failed' ? row.attempts + 1 : row.attempts
@@ -751,16 +930,15 @@ export function updateChatSendStatus(
 }
 
 export function retryChatSend(id: string) {
-  const row = getChatSendRow(id)
+  const recordingChatSendId = id.trim()
+  const row = getChatSendRow(recordingChatSendId)
   if (!row) {
     throw new Error('Job kirim chat tidak ditemukan.')
   }
-  if (row.status !== 'failed' && row.status !== 'cancelled') {
-    throw new Error('Hanya job chat failed/cancelled yang bisa di-retry.')
-  }
+  if (mapChatSend(row).deliveryState) throw new Error('Periksa Webchat sebelum mengantrekan ulang job ini.')
 
   const timestamp = nowIso()
-  db().prepare(
+  const result = db().prepare(
     `UPDATE recording_chat_sends
      SET status = 'pending',
          attempts = 0,
@@ -768,10 +946,15 @@ export function retryChatSend(id: string) {
          prepared_at = NULL,
          sent_at = NULL,
          updated_at = ?
-     WHERE id = ?`,
-  ).run(timestamp, id)
+     WHERE id = ? AND (status IN ('failed', 'cancelled') OR (${EXHAUSTED_PENDING_SQL}))
+       AND COALESCE(claim_expires_at, '') <= ? AND sending_attachment_path IS NULL
+       AND EXISTS (SELECT 1 FROM recordings WHERE id = recording_chat_sends.recording_id AND status = 'completed')`,
+  ).run(timestamp, recordingChatSendId, MAX_FAILED_ATTEMPTS, timestamp)
+  if (!result.changes) {
+    throw new Error('Hanya job chat gagal, dibatalkan, atau yang mencapai batas percobaan yang bisa di-retry.')
+  }
 
-  const updated = getChatSendRow(id)
+  const updated = getChatSendRow(recordingChatSendId)
   if (!updated) {
     throw new Error('Job kirim chat tidak ditemukan.')
   }

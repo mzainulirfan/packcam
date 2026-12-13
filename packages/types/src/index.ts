@@ -77,6 +77,7 @@ export type RecordingRow = {
   shareFilePath?: string | null
   shareFileMimeType?: string | null
   shareFileReady?: boolean
+  shopeeWaitingForOrder?: boolean
 }
 
 export type PackingWorkSessionStatus = 'active' | 'closed' | 'cancelled'
@@ -284,6 +285,9 @@ export type RecordingChatSend = {
   messageTemplate: string | null
   errorMessage: string | null
   messageSentAt?: string | null
+  deliveryState?: 'sending' | 'unconfirmed'
+  confirmedAttachmentPaths?: string[]
+  unconfirmedAttachmentPath?: string | null
   preparedAt: string | null
   sentAt: string | null
   createdAt: string

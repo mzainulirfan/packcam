@@ -104,6 +104,7 @@ type ServerRecordingRow = {
   share_file_path?: string | null
   share_file_mime_type?: string | null
   share_file_ready?: boolean
+  shopee_waiting_for_order?: number
 }
 
 type ServerScanLogRow = {
@@ -196,6 +197,7 @@ function normalizeRecordingRow(record: ServerRecordingRow): RecordingRow {
     shareFilePath: record.share_file_path ?? null,
     shareFileMimeType: record.share_file_mime_type ?? null,
     shareFileReady: Boolean(record.share_file_ready),
+    shopeeWaitingForOrder: Boolean(record.shopee_waiting_for_order),
   }
 }
 
@@ -699,6 +701,7 @@ export function createServerRecordingDraftApi(payload: {
   mediaType?: RecordingMediaType
   mimeType?: string | null
   packingSessionId?: string | null
+  replaceRecordingId?: string | null
 }) {
   return requestApi<ServerRecordingRow>('/api/recordings', {
     method: 'POST',
@@ -769,7 +772,7 @@ export function prepareShopeeChatSendApi(recordingId: string, messageTemplate?: 
 }
 
 export function readPendingShopeeChatSendsApi(extensionApiKey?: string) {
-  return requestApi<RecordingChatSend[]>('/api/chat-sends/pending', {
+  return requestApi<RecordingChatSend[]>('/api/chat-sends/pending?preview=1', {
     headers: extensionApiKey ? { 'X-Pakti-Extension-Key': extensionApiKey } : undefined,
   })
 }
@@ -778,30 +781,21 @@ export function readRecentShopeeChatSendsApi(limit = 20) {
   return requestApi<RecordingChatSend[]>(`/api/chat-sends/recent?limit=${encodeURIComponent(String(limit))}`)
 }
 
-export function readShopeeChatSendsByRecordingIdsApi(recordingIds: string[]) {
-  const ids = recordingIds.join(',')
-  return requestApi<RecordingChatSend[]>(`/api/chat-sends/by-recordings?recordingIds=${encodeURIComponent(ids)}`)
+export async function readShopeeChatSendsByRecordingIdsApi(recordingIds: string[]) {
+  const ids = [...new Set(recordingIds)]
+  const batchSize = 100
+  const requests: Promise<RecordingChatSend[]>[] = []
+  for (let offset = 0; offset < ids.length; offset += batchSize) {
+    const batch = ids.slice(offset, offset + batchSize).join(',')
+    requests.push(requestApi<RecordingChatSend[]>(`/api/chat-sends/by-recordings?recordingIds=${encodeURIComponent(batch)}`))
+  }
+  return (await Promise.all(requests)).flat()
 }
 
-export function markShopeeChatSendPreparedApi(id: string, extensionApiKey?: string) {
-  return requestApi<RecordingChatSend>(`/api/chat-sends/${encodeURIComponent(id)}/prepared`, {
+export function resolveShopeeChatSendApi(id: string, wasDelivered: boolean, messageSent: boolean) {
+  return requestApi<RecordingChatSend>(`/api/chat-sends/${encodeURIComponent(id)}/resolve`, {
     method: 'POST',
-    headers: extensionApiKey ? { 'X-Pakti-Extension-Key': extensionApiKey } : undefined,
-  })
-}
-
-export function markShopeeChatSendSentApi(id: string, extensionApiKey?: string) {
-  return requestApi<RecordingChatSend>(`/api/chat-sends/${encodeURIComponent(id)}/sent`, {
-    method: 'POST',
-    headers: extensionApiKey ? { 'X-Pakti-Extension-Key': extensionApiKey } : undefined,
-  })
-}
-
-export function markShopeeChatSendFailedApi(id: string, error: string, extensionApiKey?: string) {
-  return requestApi<RecordingChatSend>(`/api/chat-sends/${encodeURIComponent(id)}/failed`, {
-    method: 'POST',
-    headers: extensionApiKey ? { 'X-Pakti-Extension-Key': extensionApiKey } : undefined,
-    body: JSON.stringify({ error }),
+    body: JSON.stringify({ wasDelivered, messageSent }),
   })
 }
 

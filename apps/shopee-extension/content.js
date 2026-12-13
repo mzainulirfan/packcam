@@ -541,6 +541,7 @@ async function readExtensionConfig() {
 async function requestPaktiApi(path, config, init = {}) {
   const response = await fetch(`${config.apiBaseUrl}${path}`, {
     ...init,
+    signal: init.signal ?? AbortSignal.timeout(120000),
     credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
@@ -711,31 +712,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true
   }
 
-  if (message?.type === 'PAKTI_PREPARE_SHOPEE_CHAT') {
-    ;(async () => {
-      try {
-        const job = message.job || {}
-        const messageText = job.message || ''
-        const sent = await fillWebchatSearchAndAttach({ ...job, message: messageText })
-
-        navigator.clipboard?.writeText([
-          `Pembeli: ${job.buyerUsername || '-'}`,
-          `No. Pesanan: ${job.orderNumber || '-'}`,
-          `No. Resi: ${job.resiNumber || '-'}`,
-          `File: ${(job.attachments || []).map((attachment) => attachment.fileUrl || attachment.filePath).filter(Boolean).join(', ') || job.videoUrl || '-'}`,
-          '',
-          messageText,
-        ].join('\n')).catch(() => undefined)
-
-        sendResponse({ ok: true, sent })
-      } catch (error) {
-        sendResponse({ ok: false, error: error instanceof Error ? error.message : 'Prepare Shopee Webchat gagal.' })
-      }
-    })()
-
-    return true
-  }
-
   return false
 })
 
@@ -797,7 +773,7 @@ function isSafeClickableButton(element) {
  *  3. Dispatch keydown Enter pada composer (cara utama: Enter = kirim di Shopee)
  *  4. Tunggu 400ms, jika masih ada teks di composer, fallback klik tombol kirim
  */
-async function sendComposerMessage(message) {
+async function sendComposerMessage(message, beforeSend) {
   const normalizedMessage = String(message || '').trim()
   if (!normalizedMessage) throw new Error('Pesan Shopee kosong, chat tidak dikirim.')
 
@@ -833,6 +809,11 @@ async function sendComposerMessage(message) {
     throw new Error('Pesan Shopee tidak muncul di composer setelah diisi.')
   }
 
+  if (beforeSend) {
+    await beforeSend(composer)
+    pressEnterToSend(composer)
+    return true
+  }
   pressEnterToSend(composer)
   await new Promise((r) => setTimeout(r, 1200))
   const textAfterEnter = getComposerText(composer)
@@ -993,6 +974,12 @@ function normalizeUsername(value) {
   return normalizeText(value).replace(/^@+/, '')
 }
 
+function hasExactUsername(element, username) {
+  const exact = (value) => normalizeUsername(value) === username
+  return exact(element.getAttribute('title')) || exact(textOf(element)) ||
+    [...element.querySelectorAll('[title], span')].some((entry) => exact(entry.getAttribute('title')) || exact(textOf(entry)))
+}
+
 function findConversationTarget(username) {
   if (!isShopeeWebchatPage()) return null
 
@@ -1008,7 +995,7 @@ function findConversationTarget(username) {
     if (!(candidate instanceof HTMLElement) || candidate.offsetParent === null) continue
     if (candidate.matches('input[type="checkbox"], input[type="radio"], [role="checkbox"]')) continue
     const candidateText = normalizeUsername(textOf(candidate))
-    if (!candidateText || candidateText.length > 320 || !candidateText.includes(normalizedUsername)) continue
+    if (!candidateText || candidateText.length > 320 || !hasExactUsername(candidate, normalizedUsername)) continue
 
     const rect = candidate.getBoundingClientRect()
     if (rect.width < 20 || rect.height < 20) continue
@@ -1026,7 +1013,7 @@ function getVisibleElementRect(element) {
   return rect
 }
 
-function findSearchSuggestionTarget(username, input, allowFirstResult = false) {
+function findSearchSuggestionTarget(username, input) {
   if (!isShopeeWebchatPage() || !(input instanceof HTMLElement)) return null
 
   const inputRect = input.getBoundingClientRect()
@@ -1053,7 +1040,7 @@ function findSearchSuggestionTarget(username, input, allowFirstResult = false) {
 
       const candidateText = normalizeUsername(textOf(candidate))
       if (!candidateText || candidateText.length > 320) return null
-      if (!allowFirstResult && !candidateText.includes(normalizedUsername)) return null
+      if (!hasExactUsername(candidate, normalizedUsername)) return null
 
       const clickable = candidate.closest('button, a, [role="option"], [role="listitem"], li, [class*="item" i], [class*="conversation" i], [class*="chat" i]') || candidate
       if (!(clickable instanceof HTMLElement)) return null
@@ -1065,11 +1052,10 @@ function findSearchSuggestionTarget(username, input, allowFirstResult = false) {
         top: clickableRect.top,
         left: clickableRect.left,
         area: clickableRect.width * clickableRect.height,
-        exact: candidateText.split(/\s+/).includes(normalizedUsername),
       }
     })
     .filter(Boolean)
-    .sort((left, right) => Number(right.exact) - Number(left.exact) || left.top - right.top || left.left - right.left || left.area - right.area)[0]?.element || null
+    .sort((left, right) => left.top - right.top || left.left - right.left || left.area - right.area)[0]?.element || null
 }
 
 function clickConversationTarget(target) {
@@ -1099,7 +1085,7 @@ async function openConversationFromSearch(username, input) {
   let lastTarget = null
 
   while (Date.now() - startedAt < 9000) {
-    const target = findConversationTarget(username) || findSearchSuggestionTarget(username, input) || findSearchSuggestionTarget(username, input, true)
+    const target = findSearchSuggestionTarget(username, input) || findConversationTarget(username)
     if (target) {
       lastTarget = target
       target.scrollIntoView?.({ block: 'center', inline: 'nearest' })
@@ -1127,7 +1113,7 @@ function findActiveConversationHeader(username, composer = null) {
   const composerRect = composer instanceof HTMLElement ? composer.getBoundingClientRect() : null
   const candidates = [
     ...document.querySelectorAll(
-      '[data-testid*="header" i], [class*="header"], [class*="conversation-title"], [class*="chat-title"], h1, h2, h3, [role="heading"], span, div',
+      '[data-testid*="header" i], [class*="header" i], [class*="conversation-title" i], [class*="chat-title" i], h1, h2, h3, [role="heading"], [title]',
     ),
   ]
 
@@ -1136,12 +1122,15 @@ function findActiveConversationHeader(username, composer = null) {
     if (candidate.closest('[role="listbox"], [role="option"], [class*="search" i], [class*="list" i]')) continue
     if (candidate.closest('.RtZKVef1GL, .yKlwrqauc8')) continue
     const rect = candidate.getBoundingClientRect()
+    if (candidate.matches('[title]') && !candidate.closest('[data-testid*="header" i], [class*="header" i], [class*="conversation-title" i], [class*="chat-title" i], h1, h2, h3, [role="heading"]')) {
+      if (rect.top > 160 || normalizeUsername(candidate.getAttribute('title')) !== normalizedUsername) continue
+    }
     if (composerRect) {
       const inConversationPane = rect.left >= composerRect.left - 80 && rect.right <= composerRect.right + 80 && rect.bottom <= composerRect.top + 20
       if (!inConversationPane) continue
     }
     const candidateText = normalizeUsername(candidate.textContent)
-    if (candidateText && candidateText.length <= 240 && candidateText.includes(normalizedUsername)) {
+    if (candidateText && candidateText.length <= 240 && hasExactUsername(candidate, normalizedUsername)) {
       return candidate
     }
   }
@@ -1210,28 +1199,6 @@ function getJobAttachments(job) {
     : []
 }
 
-const CHAT_MESSAGE_SENT_STORAGE_PREFIX = 'pakti:shopee-chat-message-sent:'
-
-function hasLocalChatMessageSent(jobId) {
-  if (!jobId) return false
-  try {
-    return localStorage.getItem(`${CHAT_MESSAGE_SENT_STORAGE_PREFIX}${jobId}`) === '1'
-  } catch {
-    return false
-  }
-}
-
-function setLocalChatMessageSent(jobId, sent) {
-  if (!jobId) return
-  try {
-    const key = `${CHAT_MESSAGE_SENT_STORAGE_PREFIX}${jobId}`
-    if (sent) localStorage.setItem(key, '1')
-    else localStorage.removeItem(key)
-  } catch {
-    // Backend status remains the durable source; local storage is a retry fallback.
-  }
-}
-
 function inferAttachmentName(attachment, fallbackName) {
   if (attachment.fileName) return attachment.fileName
   const fromPath = String(attachment.filePath || attachment.fileUrl || '').split('?')[0].split('/').pop()
@@ -1241,7 +1208,7 @@ function inferAttachmentName(attachment, fallbackName) {
 async function downloadJobAttachment(attachment, index, headers) {
   let response
   try {
-    response = await fetch(attachment.fileUrl, { credentials: 'include', headers })
+    response = await fetch(attachment.fileUrl, { credentials: 'include', headers, signal: AbortSignal.timeout(90000) })
   } catch (error) {
     throw new Error(
       `File Shopee gagal diunduh (jaringan/CORS): ${error instanceof Error ? error.message : 'tidak diketahui'}.`,
@@ -1294,17 +1261,29 @@ function fileInputAccepts(input, kind) {
 }
 
 function getComposerAttachmentScopes(composer) {
-  const scopes = []
+  const scopes = new Set()
+  let insideComposer = true
   let current = findComposerRoot(composer) || composer?.parentElement
-  for (let depth = 0; current instanceof HTMLElement && depth < 4; depth += 1, current = current.parentElement) {
-    scopes.push(current)
-    if (current.classList.contains('yKlwrqauc8')) break
+  for (let depth = 0; current instanceof HTMLElement && current !== document.body && depth < 5; depth += 1, current = current.parentElement) {
+    if (insideComposer && depth < 4) scopes.add(current)
+
+    // Webchat can place the media preview strip above the composer as a separate sibling.
+    const sibling = current.previousElementSibling
+    if (isNearComposer(sibling, composer)) {
+      const rect = sibling.getBoundingClientRect()
+      const gap = current.getBoundingClientRect().top - rect.bottom
+      if (rect.height >= 28 && rect.height <= 200 && gap >= -4 && gap <= 72) {
+        scopes.add(sibling)
+      }
+    }
+
+    if (current.classList.contains('yKlwrqauc8')) insideComposer = false
   }
-  return [...new Set(scopes)]
+  return [...scopes]
 }
 
 function isNearComposer(element, composer) {
-  if (!(element instanceof HTMLElement) || element.offsetParent === null) return false
+  if (!(element instanceof HTMLElement) || element.offsetParent === null || getComputedStyle(element).visibility !== 'visible') return false
   const elementRect = element.getBoundingClientRect()
   const composerRect = composer.getBoundingClientRect()
   return (
@@ -1328,11 +1307,27 @@ function getComposerAttachmentEvidenceCount(composer, files) {
   const attachmentLabels = []
 
   for (const scope of scopes) {
-    for (const element of scope.querySelectorAll('img, video, canvas')) {
+    for (const element of scope.querySelectorAll('img, video, canvas, [style*="background" i]')) {
       if (!isNearComposer(element, composer)) continue
       const rect = element.getBoundingClientRect()
       if (rect.width < 32 || rect.height < 24) continue
+      if (!element.matches('img, video, canvas')) {
+        if (rect.width > 240 || rect.height > 200 || !element.style.backgroundImage.includes('url(')) continue
+      }
       mediaNodes.add(element)
+    }
+
+    for (const duration of scope.querySelectorAll('span, time, div')) {
+      if (duration.childElementCount || !/^\d{1,2}:\d{2}(?::\d{2})?$/.test(duration.textContent.trim())) continue
+      let card = duration.parentElement
+      for (let depth = 0; card instanceof HTMLElement && depth < 4; depth += 1, card = card.parentElement) {
+        const { width, height } = card.getBoundingClientRect()
+        if (width > 240 || height > 200) break
+        if (width >= 44 && height >= 36 && width <= height * 2 && isNearComposer(card, composer) && card.querySelector('svg, [aria-label*="play" i], [aria-label*="putar" i]')) {
+          mediaNodes.add(card)
+          break
+        }
+      }
     }
 
     for (const element of scope.querySelectorAll(
@@ -1359,7 +1354,9 @@ function getComposerAttachmentEvidenceCount(composer, files) {
     const fileToken = searchableFileName(file.name)
     return fileToken.length >= 6 && attachmentLabels.some((label) => label.includes(fileToken))
   }).length
-  return Math.max(namedCount, mediaNodes.size, attachmentCards.size)
+  const media = [...mediaNodes]
+  const mediaCount = media.filter((element) => !media.some((other) => other !== element && other.contains(element))).length
+  return Math.max(namedCount, mediaCount, attachmentCards.size)
 }
 
 function getShopeeAttachmentError(composer) {
@@ -1382,7 +1379,6 @@ function isShopeeAttachmentUploadBusy(composer) {
     '[class*="uploading" i]',
     '[class*="upload-progress" i]',
     '[class*="progress-bar" i]',
-    '[class*="loading" i]',
   ].join(', ')
 
   for (const scope of getComposerAttachmentScopes(composer)) {
@@ -1400,17 +1396,18 @@ function isShopeeAttachmentUploadBusy(composer) {
   return false
 }
 
-function getConversationMediaEvidence(composer) {
+function getOutgoingConversationMedia(composer) {
   const composerRect = composer.getBoundingClientRect()
   const composerRoot = findComposerRoot(composer)
-  const media = []
-  const seen = new Set()
+  const previewStrips = getComposerAttachmentScopes(composer).filter((scope) => !scope.contains(composer))
+  const media = new Map()
+  const outgoingSelector = '[data-direction="outgoing"], [data-sender="self"], [data-is-self="true"], [data-is-mine="true"], [data-testid*="outgoing" i], [class*="message-outgoing" i], [class*="message-self" i], [class*="message-own" i], [class*="message-right" i]'
   const candidates = document.querySelectorAll(
-    'img, video, a[href$=".mp4" i], a[href$=".mov" i], a[href$=".webm" i], [style*="background-image" i]',
+    'img, video, a[href*=".mp4" i], a[href*=".mov" i], a[href*=".webm" i], [style*="background-image" i]',
   )
 
   for (const element of candidates) {
-    if (!(element instanceof HTMLElement) || element.offsetParent === null || composerRoot?.contains(element)) continue
+    if (!(element instanceof HTMLElement) || element.offsetParent === null || composerRoot?.contains(element) || previewStrips.some((strip) => strip.contains(element))) continue
     const rect = element.getBoundingClientRect()
     if (
       rect.width < 40 ||
@@ -1420,16 +1417,11 @@ function getConversationMediaEvidence(composer) {
       rect.right > composerRect.right + 100
     ) continue
 
-    let ancestor = element
-    let isAvatar = false
-    for (let depth = 0; ancestor instanceof HTMLElement && depth < 4; depth += 1, ancestor = ancestor.parentElement) {
-      const identity = `${ancestor.className || ''} ${ancestor.getAttribute('data-testid') || ''} ${ancestor.getAttribute('aria-label') || ''}`
-      if (/(^|[\s_-])(?:avatar|profile|emoji|sticker)(?:[\s_-]|$)/i.test(identity)) {
-        isAvatar = true
-        break
-      }
-    }
-    if (isAvatar) continue
+    const bubble = element.closest('[data-message-id], [data-testid*="message-item" i], [class*="message-item" i], [data-direction]') ||
+      element.closest(outgoingSelector)
+    const outgoing = bubble?.closest(outgoingSelector)
+    if (!outgoing || bubble.matches('[data-direction="incoming"], [data-is-self="false"]') ||
+      element.closest('[class*="avatar" i], [class*="emoji" i], [class*="sticker" i]')) continue
 
     const source = element instanceof HTMLImageElement
       ? element.currentSrc || element.src || element.getAttribute('src') || ''
@@ -1439,11 +1431,14 @@ function getConversationMediaEvidence(composer) {
           ? element.href
           : element.getAttribute('style') || ''
     const alt = element.getAttribute('alt') || element.getAttribute('title') || ''
-    const identity = `${element.tagName}:${source || alt || element.className || rect.width + 'x' + rect.height}`
-    if (!source && !alt && !/(video|image|media|attachment)/i.test(String(element.className || ''))) continue
-    if (seen.has(identity)) continue
-    seen.add(identity)
-    media.push(identity)
+    const identity = bubble.getAttribute('data-message-id') || bubble.id || source
+    if (!identity) continue
+    const isVideo = element.matches('video, a[href*=".mp4" i], a[href*=".mov" i], a[href*=".webm" i]') ||
+      bubble.matches('[data-media-type="video"]') ||
+      Boolean(bubble.querySelector('video, [data-media-type="video"], [aria-label*="play video" i], [aria-label*="putar video" i]'))
+    const kind = isVideo ? 'video' : 'image'
+    const current = media.get(identity)
+    if (!current || isVideo) media.set(identity, { kind, label: alt })
   }
 
   return media
@@ -1453,12 +1448,16 @@ async function waitForShopeeAttachmentReady(composer, files, previousEvidenceCou
   const totalBytes = files.reduce((sum, file) => sum + (Number(file.size) || 0), 0)
   const timeoutMs = Math.min(120000, Math.max(30000, Math.ceil(totalBytes / (1024 * 1024)) * 1200))
   let stableReadyChecks = 0
+  let detected = 0
+  let uploadBusy = false
   const ready = await waitForCondition(() => {
     const uploadError = getShopeeAttachmentError(composer)
     if (uploadError) return { error: uploadError }
 
     const evidenceCount = getComposerAttachmentEvidenceCount(composer, files)
-    if (evidenceCount >= previousEvidenceCount + files.length && !isShopeeAttachmentUploadBusy(composer)) {
+    detected = Math.max(0, evidenceCount - previousEvidenceCount)
+    uploadBusy = isShopeeAttachmentUploadBusy(composer)
+    if (detected >= files.length && !uploadBusy) {
       stableReadyChecks += 1
       return stableReadyChecks >= 4 ? { evidenceCount } : null
     }
@@ -1471,19 +1470,23 @@ async function waitForShopeeAttachmentReady(composer, files, previousEvidenceCou
     throw new Error(`Shopee menolak lampiran: ${ready.error}`)
   }
   if (!ready) {
-    throw new Error('Preview atau status unggah lampiran Shopee belum terkonfirmasi. Pesan ditahan agar tidak terkirim tanpa foto/video.')
+    const uploadStatus = uploadBusy ? ', unggahan masih berlangsung' : ''
+    throw new Error(`Preview atau status unggah lampiran Shopee belum terkonfirmasi (${Math.min(detected, files.length)}/${files.length} lampiran terbaca${uploadStatus}). Pesan ditahan agar tidak terkirim tanpa foto/video.`)
   }
 }
 
-async function waitForConversationMedia(composer, files, previousMedia) {
-  const baseline = new Set(previousMedia)
-  const sentMedia = await waitForCondition(() => {
-    const added = getConversationMediaEvidence(composer).filter((item) => !baseline.has(item))
-    return added.length >= files.length ? added : null
+async function waitForOutgoingAttachment(composer, buyer, file, baseline) {
+  const evidence = await waitForCondition(() => {
+    if (!findActiveConversationHeader(buyer, composer)) return null
+    const added = [...getOutgoingConversationMedia(composer)].filter(([identity]) => !baseline.has(identity))
+    if (added.length !== 1 || added[0][1].kind !== fileKind(file)) return null
+    const { label } = added[0][1]
+    const explicitName = label.match(/[^/\\]+\.(?:mp4|webm|mov|jpg|jpeg|png|webp)$/i)?.[0]
+    return !explicitName || explicitName.toLowerCase() === file.name.toLowerCase() ? added[0] : null
   }, 45000, 500)
 
-  if (!sentMedia) {
-    throw new Error(`Teks chat sudah terkirim, tetapi Shopee belum menampilkan ${files.length === 1 ? 'lampiran' : 'semua lampiran'} di percakapan. Job ditahan untuk kirim ulang media saja.`)
+  if (!evidence) {
+    throw new Error('Lampiran belum dapat dikonfirmasi sebagai pesan keluar di percakapan pembeli. Periksa Webchat sebelum mengirim ulang.')
   }
 }
 
@@ -1525,38 +1528,28 @@ async function ensureFileInputsReady() {
 }
 
 async function attachFilesToShopee(files, kind, composer) {
-  const fileInput = findFileInput(kind)
-  if (!fileInput) {
-    throw new Error(`Input file Shopee untuk ${kind === 'video' ? 'video' : kind === 'image' ? 'foto' : 'file'} tidak ditemukan.`)
-  }
+  const label = kind === 'video' ? 'video' : kind === 'image' ? 'foto' : 'lampiran'
+  for (let offset = 0; offset < files.length;) {
+    const fileInput = findFileInput(kind)
+    if (!fileInput) {
+      throw new Error(`Input file Shopee untuk ${label} tidak ditemukan.`)
+    }
 
-  const previousEvidenceCount = getComposerAttachmentEvidenceCount(composer, files)
-  const dt = new DataTransfer()
-  files.forEach((file) => dt.items.add(file))
-  fileInput.files = dt.files
-  fileInput.dispatchEvent(new Event('input', { bubbles: true }))
-  fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+    const batch = fileInput.multiple ? files.slice(offset) : [files[offset]]
+    const previousEvidenceCount = getComposerAttachmentEvidenceCount(composer, batch)
+    const transfer = new DataTransfer()
+    batch.forEach((file) => transfer.items.add(file))
+    fileInput.files = transfer.files
+    if (fileInput.files?.length !== batch.length) {
+      throw new Error(`File Shopee untuk ${label} belum terpasang ke input file.`)
+    }
 
-  const attached = await waitForCondition(
-    () => fileInput.files?.length === files.length && files.every((file, index) => fileInput.files[index]?.name === file.name),
-    3000,
-    150,
-  )
-  if (!attached) {
-    throw new Error(`File Shopee untuk ${kind === 'video' ? 'video' : kind === 'image' ? 'foto' : 'lampiran'} belum terpasang ke input file.`)
+    fileInput.dispatchEvent(new Event('input', { bubbles: true }))
+    fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+    // Webchat bisa mengosongkan input setelah mengambil file untuk unggahan.
+    await waitForShopeeAttachmentReady(composer, batch, previousEvidenceCount)
+    offset += batch.length
   }
-
-  await waitForShopeeAttachmentReady(composer, files, previousEvidenceCount)
-}
-
-async function sendAttachmentsOnly(composer, files, mediaBeforeSend) {
-  if (getComposerText(composer)) {
-    throw new Error('Composer masih berisi teks; media tidak dikirim ulang agar pesan tidak terkirim ganda.')
-  }
-  if (!clickSendButton(composer)) {
-    throw new Error('Tombol kirim lampiran Shopee tidak ditemukan atau belum aktif.')
-  }
-  await waitForConversationMedia(composer, files, mediaBeforeSend)
 }
 
 async function fillWebchatSearchAndAttach(job) {
@@ -1573,53 +1566,47 @@ async function fillWebchatSearchAndAttach(job) {
   input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Enter' }))
   const composer = await openConversationFromSearch(job.buyerUsername, input)
   if (!composer) throw new Error(`Percakapan Shopee untuk ${job.buyerUsername} tidak ditemukan atau chatbox belum terbuka.`)
-  const attachments = getJobAttachments(job)
-  const messageAlreadySent = Boolean(job.messageSentAt) || hasLocalChatMessageSent(job.id)
-  const files = []
-  if (attachments.length > 0) {
-    try {
-      const stored = await new Promise((resolve) => chrome.storage.sync.get({ apiKey: '' }, resolve))
-      const headers = stored.apiKey ? { 'X-Pakti-Extension-Key': stored.apiKey } : undefined
-      for (let index = 0; index < attachments.length; index += 1) {
-        files.push(await downloadJobAttachment(attachments[index], index, headers))
-      }
-      validateChatAttachments(files)
-      await ensureFileInputsReady()
-      const videoFiles = files.filter((file) => fileKind(file) === 'video')
-      const imageFiles = files.filter((file) => fileKind(file) === 'image')
-      const otherFiles = files.filter((file) => fileKind(file) === 'file')
-      const hasVideoSpecificInput = Boolean([...document.querySelectorAll('input[type="file"]')].find((input) => isSpecificFileInput(input, 'video')))
-      const hasImageSpecificInput = Boolean([...document.querySelectorAll('input[type="file"]')].find((input) => isSpecificFileInput(input, 'image')))
+  if (!job.onProgress) return sendComposerMessage(job.message)
 
-      if (videoFiles.length > 0 && imageFiles.length > 0 && (hasVideoSpecificInput || hasImageSpecificInput)) {
-        await attachFilesToShopee(videoFiles, 'video', composer)
-        await attachFilesToShopee(imageFiles, 'image', composer)
-        if (otherFiles.length > 0) await attachFilesToShopee(otherFiles, 'file', composer)
-      } else {
-        await attachFilesToShopee(files, videoFiles.length > 0 ? 'video' : imageFiles.length > 0 ? 'image' : 'file', composer)
-      }
-    } catch (e) {
-      throw new Error(e instanceof Error ? e.message : 'File Shopee gagal dipasang.')
+  const confirmed = new Set(job.confirmedAttachmentPaths || [])
+  const attachments = getJobAttachments(job).filter((file) => !confirmed.has(file.filePath))
+  let includeMessage = !job.messageSentAt
+  const config = await readExtensionConfig()
+  const headers = config.apiKey ? { 'X-Pakti-Extension-Key': config.apiKey } : undefined
+  const assertBuyer = (activeComposer) => {
+    if (!activeComposer.isConnected || findComposerInput() !== activeComposer || !findActiveConversationHeader(job.buyerUsername, activeComposer)) {
+      throw new Error('Percakapan aktif berubah. Periksa pembeli di Webchat.')
     }
   }
-  if (messageAlreadySent) {
-    if (files.length === 0) throw new Error('Pesan sebelumnya sudah terkirim, tetapi job tidak memiliki lampiran untuk dikirim ulang.')
-    const mediaBeforeSend = getConversationMediaEvidence(composer)
-    await sendAttachmentsOnly(composer, files, mediaBeforeSend)
-    return true
-  }
 
-  if (!job.message) {
-    throw new Error('Pesan Shopee kosong, chat tidak dikirim.')
-  }
-
-  const mediaBeforeSend = files.length > 0 ? getConversationMediaEvidence(composer) : []
-  const sent = await sendComposerMessage(job.message)
-  if (!sent) return false
-
-  if (files.length > 0) {
-    if (typeof job.onMessageSent === 'function') await job.onMessageSent()
-    await waitForConversationMedia(composer, files, mediaBeforeSend)
+  for (let index = 0; index < attachments.length; index += 1) {
+    const attachment = attachments[index]
+    const file = await downloadJobAttachment(attachment, index, headers)
+    validateChatAttachments([file])
+    assertBuyer(composer)
+    if (getComposerText(composer) || getComposerAttachmentEvidenceCount(composer, []) > 0) {
+      throw new Error('Masih ada draf di percakapan. Selesaikan draf di Webchat sebelum menjalankan job.')
+    }
+    await ensureFileInputsReady()
+    await attachFilesToShopee([file], fileKind(file), composer)
+    const baseline = getOutgoingConversationMedia(composer)
+    async function startSend(activeComposer) {
+      assertBuyer(activeComposer)
+      await job.onProgress('start', attachment.filePath)
+      assertBuyer(activeComposer)
+    }
+    if (includeMessage) {
+      await sendComposerMessage(job.message, startSend)
+    } else {
+      await startSend(composer)
+      if (!clickSendButton(composer)) throw new Error('Tombol kirim lampiran Shopee belum aktif.')
+    }
+    await waitForOutgoingAttachment(composer, job.buyerUsername, file, baseline)
+    if (includeMessage && getComposerText(composer)) {
+      throw new Error('Lampiran muncul, tetapi teks masih ada di kolom pesan. Periksa Webchat.')
+    }
+    await job.onProgress('confirm', attachment.filePath, includeMessage)
+    includeMessage = false
   }
 
   return true
@@ -1627,12 +1614,12 @@ async function fillWebchatSearchAndAttach(job) {
 
 // Kirim chat otomatis hanya dari tab Shopee Webchat, bukan sidebar/minichat Seller Center.
 {
-  let lastAutoJobId = ''
   let lastShippingAutoJobId = ''
   let autoRunBusy = false
   let autoRunStartTimer = null
   let autoRunInterval = null
   let webchatAutoRunStarted = false
+  let lastAutoPrepareAt = 0
 
   function getErrorText(error) {
     if (error instanceof Error) return `${error.name} ${error.message} ${error.stack || ''}`
@@ -1716,7 +1703,7 @@ async function fillWebchatSearchAndAttach(job) {
   async function autoPrepareReadyVideoChats(config) {
     const result = await requestPaktiApi('/api/chat-sends/auto-prepare-ready', config, {
       method: 'POST',
-      body: JSON.stringify({ limit: 5, taskType: 'packing' }),
+      body: JSON.stringify({ limit: 5, taskType: 'all' }),
     }).catch((error) => {
       if (isExtensionContextInvalidated(error)) throw error
       console.warn('[Pakti] auto prepare video chat gagal', error)
@@ -1744,106 +1731,75 @@ async function fillWebchatSearchAndAttach(job) {
     })
   }
 
-  async function autoRunPending() {
-    if (!isShopeeWebchatPage()) return
-    if (autoRunBusy) return
-    autoRunBusy = true
-    let activeAutoJob = null
-    let autoMessageSent = false
-    try {
-      const stored = await readExtensionConfig()
-      await autoPrepareReadyVideoChats(stored)
-      const base = stored.apiBaseUrl
-      const res = await fetch(`${base}/api/chat-sends/pending`, {
-        credentials: 'include',
-        headers: stored.apiKey ? { 'X-Pakti-Extension-Key': stored.apiKey } : undefined,
-      })
-      const payload = await res.json().catch(() => null)
-      const chatJob = payload?.ok && Array.isArray(payload.data) ? payload.data[0] : null
-      const shippingJob = chatJob ? null : await requestPaktiApi('/api/shopee/shipping-chat/next', stored)
-      await sendExtensionHeartbeat(stored, {
-        pendingVideoCount: payload?.ok && Array.isArray(payload.data) ? payload.data.length : null,
-        pendingShippingAvailable: Boolean(shippingJob),
-      })
-      if (!chatJob && !shippingJob) return
-
-      if (!chatJob) {
-        if (shippingJob?.id && shippingJob.id === lastShippingAutoJobId) return
-        await autoRunShippingChat(stored)
-        return
-      }
-      const job = chatJob
-      if (!job || job.id === lastAutoJobId) return
-      const input = findSearchInput()
-      // Tunggu halaman Webchat siap tanpa menghabiskan percobaan job.
-      if (!input) return
-      // Ada job Pakti yang menunggu; bersihkan pencarian lama agar target antrean
-      // tidak tertahan selamanya oleh input yang masih fokus.
-      if (input.value.trim()) {
-        clearSearchInput()
-      }
-      
-      activeAutoJob = job
-      autoMessageSent = Boolean(job.messageSentAt) || hasLocalChatMessageSent(job.id)
-      const message = job.messageTemplate || `Halo kak ${job.buyerUsername || ''}, berikut video dokumentasi paket untuk pesanan ${job.orderNumber || '-'} resi ${job.resiNumber}.`
-      const sent = await fillWebchatSearchAndAttach({
-        ...job,
-        message,
-        onMessageSent: async () => {
-          autoMessageSent = true
-          setLocalChatMessageSent(job.id, true)
-          await requestPaktiApi(`/api/chat-sends/${encodeURIComponent(job.id)}/message-sent`, stored, { method: 'POST' })
-        },
-      })
-      if (!sent) {
-        throw new Error('Tombol kirim Shopee Webchat tidak ditemukan.')
-      }
-      // prepared_at diisi otomatis oleh endpoint sent — cukup 1 call.
-      const sentResponse = await fetch(`${base}/api/chat-sends/${encodeURIComponent(job.id)}/sent`, {
+  async function sendClaimedVideoJob(job, config) {
+    const progress = (action, filePath, messageSent, error) =>
+      requestPaktiApi(`/api/chat-sends/${encodeURIComponent(job.id)}/progress`, config, {
         method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json', ...(stored.apiKey ? { 'X-Pakti-Extension-Key': stored.apiKey } : {}) },
+        body: JSON.stringify({ action, filePath, messageSent, error, claimToken: job.claimToken }),
       })
-      if (!sentResponse.ok) {
-        throw new Error(`Gagal menandai chat terkirim (${sentResponse.status}).`)
+    try {
+      const message = job.messageTemplate || `Halo kak ${job.buyerUsername || ''}, berikut video dokumentasi paket untuk pesanan ${job.orderNumber || '-'} resi ${job.resiNumber}.`
+      if (getJobAttachments(job).some((attachment) => !job.confirmedAttachmentPaths?.includes(attachment.filePath))) {
+        await fillWebchatSearchAndAttach({ ...job, message, onProgress: progress })
       }
-
-      setLocalChatMessageSent(job.id, false)
-      // Bersihkan pencarian untuk job berikutnya
-      clearSearchInput()
-      lastAutoJobId = job.id
+      return await progress('sent')
     } catch (error) {
-      if (isExtensionContextInvalidated(error)) {
-        stopAutoRunTimers()
-        return
-      }
-      if (activeAutoJob) {
-        // Jangan biarkan input sisa percobaan membuat retry berikutnya dianggap ketikan manual.
-        clearSearchInput()
-        const stored = await readExtensionConfig().catch(() => null)
-        const errorMessage = error instanceof Error ? error.message : 'Extension gagal mengirim Shopee Webchat.'
-        if (isBuyerNotFoundError(error)) {
-          if (stored) {
-            await requestPaktiApi(`/api/chat-sends/${encodeURIComponent(activeAutoJob.id)}/cancelled`, stored, {
-              method: 'POST',
-              body: JSON.stringify({ error: errorMessage || 'Percakapan Shopee tidak ditemukan.' }),
-            }).catch(() => undefined)
-          }
-          return
-        }
-        if (stored) {
-          await requestPaktiApi(`/api/chat-sends/${encodeURIComponent(activeAutoJob.id)}/failed`, stored, {
-            method: 'POST',
-            body: JSON.stringify({ error: errorMessage, messageSent: autoMessageSent }),
-          }).catch(() => undefined)
-        }
-      }
-      console.warn('[Pakti] autoRunPending gagal', error)
+      const errorMessage = error instanceof Error ? error.message : 'Extension gagal mengirim Shopee Webchat.'
+      await progress(isBuyerNotFoundError(error) ? 'cancelled' : 'failed', undefined, undefined, errorMessage).catch(() => undefined)
+      throw error
+    } finally {
+      clearSearchInput()
     }
-    finally {
+  }
+
+  async function runWebchatQueue(requestedId) {
+    if (!isShopeeWebchatPage() || !findSearchInput()) {
+      if (requestedId) throw new Error('Tunggu Shopee Webchat siap.')
+      return null
+    }
+    if (autoRunBusy) {
+      if (requestedId) throw new Error('Webchat sedang mengerjakan job lain.')
+      return null
+    }
+    autoRunBusy = true
+    try {
+      const config = await readExtensionConfig()
+      if (!requestedId && Date.now() - lastAutoPrepareAt >= 30000) {
+        lastAutoPrepareAt = Date.now()
+        void autoPrepareReadyVideoChats(config).catch((error) => console.warn('[Pakti] pemulihan antrean gagal', error))
+      }
+      const job = await requestPaktiApi('/api/chat-sends/claim', config, {
+        method: 'POST', body: JSON.stringify({ id: requestedId }),
+      })
+      if (job) {
+        await sendExtensionHeartbeat(config)
+        return await sendClaimedVideoJob(job, config)
+      }
+      if (requestedId) throw new Error('Job sudah diklaim, terkirim, atau perlu diperiksa di Pakti.')
+      const shippingJob = await requestPaktiApi('/api/shopee/shipping-chat/next', config)
+      await sendExtensionHeartbeat(config, { pendingVideoCount: 0, pendingShippingAvailable: Boolean(shippingJob) })
+      if (shippingJob && shippingJob.id !== lastShippingAutoJobId) await autoRunShippingChat(config)
+      return null
+    } finally {
       autoRunBusy = false
     }
   }
+
+  function autoRunPending() {
+    void runWebchatQueue().catch((error) => {
+      if (isExtensionContextInvalidated(error)) stopAutoRunTimers()
+      else console.warn('[Pakti] autoRunPending gagal', error)
+    })
+  }
+
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type !== 'PAKTI_SEND_CLAIMED_CHAT' || typeof message.id !== 'string') return false
+    void runWebchatQueue(message.id).then(
+      (job) => sendResponse({ ok: true, job }),
+      (error) => sendResponse({ ok: false, error: error instanceof Error ? error.message : 'Webchat gagal memproses job.' }),
+    )
+    return true
+  })
   function startWebchatAutoRun() {
     if (webchatAutoRunStarted || !isShopeeWebchatPage()) return
     webchatAutoRunStarted = true

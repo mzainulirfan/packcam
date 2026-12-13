@@ -28,10 +28,9 @@ Extractor saat ini memakai heuristic DOM umum. Mapping final perlu disesuaikan s
 
 1. Dari Pakti Web History, buka detail recording dan klik `prepare-shopee-chat`.
 2. Buka halaman `https://seller.shopee.co.id/new-webchat/conversations`.
-3. Klik extension lalu klik `Load Pending Chats`.
-4. Pilih job yang ingin diproses.
-5. Klik `Prepare Shopee Chat`.
-6. Extension akan mencari pembeli di tab Webchat, melampirkan video jika tersedia, mengirim pesan, dan menandai job sebagai `sent`.
+3. Webchat mengambil antrean otomatis. Untuk memilih job tertentu, buka extension, muat antrean, lalu klik `Kirim chat terpilih`.
+4. Worker mengunci job di Pakti, mencocokkan username pembeli, lalu mengirim dan memeriksa setiap lampiran. Pakti mencatat `sent` setelah seluruh lampiran terkonfirmasi.
+5. Jika status `Perlu verifikasi di Webchat` muncul, periksa lampiran di percakapan pembeli. Catat hasilnya lewat halaman Shopee di Pakti sebelum mencoba lagi.
 
 Pengiriman chat hanya berjalan di tab Shopee Webchat (`/new-webchat/conversations`). Sidebar/minichat Seller Center tidak dipakai.
 
@@ -47,7 +46,7 @@ Pengiriman chat hanya berjalan di tab Shopee Webchat (`/new-webchat/conversation
 
 1. Pastikan order Shopee sudah tersync dari halaman shipping.
 2. Biarkan tab `https://seller.shopee.co.id/new-webchat/conversations` terbuka.
-3. Extension otomatis meminta backend menyiapkan job video untuk recording `packing` hari ini yang sudah selesai dan punya order Shopee.
+3. Extension meminta backend memulihkan antrean QC dan packing hari ini. Bukti QC yang menunggu order juga masuk antrean saat data pembeli tersinkron.
 4. Extension mengirim video chat dari tab Webchat dan menandai job sebagai `sent`.
 5. Jika buyer tidak ditemukan di Webchat, job ditandai `cancelled` agar antrean lanjut.
 
@@ -58,7 +57,7 @@ Popup menampilkan mode tab aktif:
 - `[~] seller page`: halaman Seller Center lain, bukan halaman utama automation.
 - `[!] unsupported`: tab bukan Shopee Seller.
 
-Tombol `[auto-prepare-video]` dapat dipakai untuk memaksa backend mengecek recording `packing` hari ini dan membuat job video chat tanpa membuka detail rekaman satu per satu.
+Tombol `[auto-prepare-video]` mengecek bukti QC dan packing hari ini untuk melengkapi antrean.
 
 Job `failed` atau `cancelled` bisa dipantau dan di-retry manual dari Admin Console Pakti. Job `sent` tidak akan di-reset oleh auto-prepare maupun retry otomatis.
 

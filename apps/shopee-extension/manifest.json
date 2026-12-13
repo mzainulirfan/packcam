@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pakti Shopee Sync",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Sync order Shopee Seller dan kirim video dokumentasi packing via Webchat.",
   "permissions": ["activeTab", "tabs", "storage"],
   "host_permissions": [

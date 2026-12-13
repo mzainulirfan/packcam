@@ -82,6 +82,9 @@ function ensurePackingColumns(database: SQLiteDatabase) {
   ensureColumn(database, 'recordings', 'packing_pay_status', 'TEXT')
   ensureColumn(database, 'recordings', 'packing_pay_breakdown', 'TEXT')
   ensureColumn(database, 'recordings', 'packing_pay_rule_id', 'TEXT')
+  ensureColumn(database, 'recordings', 'replacement_recording_id', 'TEXT')
+  ensureColumn(database, 'recordings', 'packing_qc_recording_id', 'TEXT')
+  ensureColumn(database, 'recordings', 'shopee_waiting_for_order', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(database, 'packing_work_sessions', 'payment_id', 'TEXT')
   ensureColumn(database, 'packing_work_sessions', 'paid_at', 'TEXT')
   ensureColumn(database, 'packing_work_sessions', 'paid_amount', 'INTEGER')
@@ -91,6 +94,10 @@ function ensurePackingColumns(database: SQLiteDatabase) {
   ensureColumn(database, 'packing_work_sessions', 'created_by_operator_code', 'TEXT')
   ensureColumn(database, 'recording_chat_sends', 'attachment_file_paths', 'TEXT')
   ensureColumn(database, 'recording_chat_sends', 'message_sent_at', 'TEXT')
+  ensureColumn(database, 'recording_chat_sends', 'claim_token', 'TEXT')
+  ensureColumn(database, 'recording_chat_sends', 'claim_expires_at', 'TEXT')
+  ensureColumn(database, 'recording_chat_sends', 'sending_attachment_path', 'TEXT')
+  ensureColumn(database, 'recording_chat_sends', 'confirmed_attachment_paths', 'TEXT')
 
   database.exec(`UPDATE recordings SET media_type = 'video' WHERE media_type IS NULL OR media_type = ''`)
 }

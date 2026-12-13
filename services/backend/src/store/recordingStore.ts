@@ -23,6 +23,7 @@ import { calculatePackingPayForOrder, calculatePackingPayForRule, getPackingPayR
 import { assertSessionsNotLocked } from './packingDraftLock'
 import { assertActivePackingSessionForOperator } from './packingSessionStore'
 import { getShopeeOrderByResi } from './orderStore'
+import { retireChatSendsForRecording } from './chatSendStore'
 
 type RecordingRow = {
   id: string
@@ -51,6 +52,9 @@ type RecordingRow = {
   packing_pay_status: PackingPayStatus | null
   packing_pay_breakdown: string | null
   packing_pay_rule_id: string | null
+  replacement_recording_id: string | null
+  packing_qc_recording_id: string | null
+  shopee_waiting_for_order: number
   created_at: string
   updated_at: string
   share_file_name?: string
@@ -106,6 +110,7 @@ type RecordingDraftInput = {
   mediaType?: RecordingMediaType | null
   mimeType?: string | null
   packingSessionId?: string | null
+  replaceRecordingId?: string | null
 }
 
 const JSON_STATE_KEY = 'current'
@@ -184,7 +189,8 @@ function recordingSelectFields() {
   return `id, resi_number, task_type, operator_name, operator_code, file_name, file_path, media_type, mime_type,
           file_size_bytes, record_date, start_time, end_time, duration_seconds, status, note,
           packing_session_id, packer_operator_name, packer_operator_code, order_number, shipping_channel,
-          order_snapshot, packing_pay_amount, packing_pay_status, packing_pay_breakdown, packing_pay_rule_id, created_at, updated_at`
+          order_snapshot, packing_pay_amount, packing_pay_status, packing_pay_breakdown, packing_pay_rule_id,
+          replacement_recording_id, packing_qc_recording_id, shopee_waiting_for_order, created_at, updated_at`
 }
 
 function resolvePackingPay(resiNumber: string) {
@@ -230,18 +236,19 @@ function parseOrderSnapshot(value: string | null) {
   }
 }
 
-function canStartPackingForResi(resiNumber: string) {
+function getCompletedQcId(resiNumber: string) {
   const row = db()
-    .prepare(
-      `SELECT COUNT(*) AS count
+    .prepare<{ id: string }>(
+      `SELECT id
        FROM recordings
        WHERE resi_number = ?
          AND task_type = 'qc'
-         AND status = 'completed'`,
+         AND status = 'completed'
+       LIMIT 1`,
     )
-    .get(resiNumber.trim()) as { count: number }
+    .get(resiNumber.trim())
 
-  return (row.count ?? 0) > 0
+  return row?.id ?? null
 }
 
 function sanitizeFileSegment(value: string) {
@@ -434,8 +441,20 @@ export function createRecordingDraft(input: RecordingDraftInput) {
       throw new Error('Recording yang sudah selesai tidak dapat ditulis ulang.')
     }
   }
-  if (taskType === 'packing' && !canStartPackingForResi(input.resiNumber)) {
+  const packingQcId = taskType === 'packing' ? getCompletedQcId(input.resiNumber) : null
+  if (taskType === 'packing' && !packingQcId) {
     throw new Error('Packing hanya bisa dimulai setelah QC selesai untuk resi ini.')
+  }
+  if (existing?.packing_qc_recording_id && existing.packing_qc_recording_id !== packingQcId) {
+    throw new Error('Bukti QC sudah diganti. Scan resi lagi untuk membuat bukti packing baru.')
+  }
+  const replacementId = input.replaceRecordingId?.trim() || existing?.replacement_recording_id || null
+  if (replacementId) {
+    const replacement = getRecordingById(replacementId)
+    if (!replacement || replacement.id === id || replacement.status !== 'completed' || replacement.task_type !== taskType ||
+      replacement.resi_number.trim().toLowerCase() !== input.resiNumber.trim().toLowerCase()) {
+      throw new Error('Bukti yang akan diganti sudah berubah. Scan ulang untuk mengambil status terbaru.')
+    }
   }
   const mediaType = normalizeMediaType(input.mediaType)
   const packingSession = taskType === 'packing'
@@ -481,9 +500,11 @@ export function createRecordingDraft(input: RecordingDraftInput) {
       packing_pay_status,
       packing_pay_breakdown,
       packing_pay_rule_id,
+      replacement_recording_id,
+      packing_qc_recording_id,
       created_at,
       updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       resi_number = excluded.resi_number,
       task_type = excluded.task_type,
@@ -501,6 +522,8 @@ export function createRecordingDraft(input: RecordingDraftInput) {
       packing_session_id = excluded.packing_session_id,
       packer_operator_name = excluded.packer_operator_name,
       packer_operator_code = excluded.packer_operator_code,
+      replacement_recording_id = excluded.replacement_recording_id,
+      packing_qc_recording_id = excluded.packing_qc_recording_id,
       updated_at = excluded.updated_at`,
   ).run(
     id,
@@ -529,6 +552,8 @@ export function createRecordingDraft(input: RecordingDraftInput) {
     null,
     null,
     null,
+    replacementId,
+    packingQcId,
     timestamp,
     timestamp,
   )
@@ -620,7 +645,8 @@ export function finalizeRecording(
   }
 
   const pendingPath = getPendingRecordingPath(id)
-  if (fs.existsSync(pendingPath)) {
+  if (recording.status === 'completed') return recording
+  if (recording.replacement_recording_id || fs.existsSync(pendingPath) || fs.existsSync(getUploadedFilePath(recording))) {
     return finalizePendingRecording(recording, {
       endTime: payload.endTime,
       note: payload.note ?? null,
@@ -851,24 +877,13 @@ export function invalidateCompletedRecordingsForResi(resiNumber: string) {
     throw new Error('Resi tidak boleh kosong.')
   }
 
-  const timestamp = nowIso()
-  const note = 'QC diulang. Rekaman sebelumnya tidak valid dan packing harus diulang.'
-  const updatedRows = db()
-    .prepare(
-      `UPDATE recordings
-       SET status = 'error',
-           note = ?,
-           updated_at = ?
-       WHERE resi_number = ?
-         AND status = 'completed'
-         AND task_type IN ('qc', 'packing')`,
-    )
-    .run(note, timestamp, normalizedResi)
+  db().transaction(() => {
+    const completed = listRecordingsByResi(normalizedResi).filter((record) => record.status === 'completed')
+    if (completed.length === 0) throw new Error('Tidak ada QC atau packing selesai yang bisa diulang.')
+    retireCompletedProofs(completed, 'QC diulang. Rekaman sebelumnya tidak valid dan packing harus diulang.')
+  })()
 
-  if ((updatedRows.changes ?? 0) === 0) {
-    throw new Error('Tidak ada QC atau packing selesai yang bisa diulang.')
-  }
-
+  broadcastBackendEvent('chat-sends-updated', { resiNumber: normalizedResi })
   broadcastBackendEvent('recordings-updated', { resiNumber: normalizedResi, action: 'repeat-qc' })
   const rows = db()
     .prepare(
@@ -881,6 +896,14 @@ export function invalidateCompletedRecordingsForResi(resiNumber: string) {
     .all(normalizedResi) as RecordingRow[]
 
   return rows.map(withRecordingShareFileInfo)
+}
+
+function retireCompletedProofs(records: RecordingRow[], note: string) {
+  for (const record of records) {
+    retireChatSendsForRecording(record.id, [record.file_path, getRecordingShareFileInfo(record).filePath])
+    db().prepare(`UPDATE recordings SET status = 'error', note = ?, shopee_waiting_for_order = 0, updated_at = ? WHERE id = ?`)
+      .run(note, nowIso(), record.id)
+  }
 }
 
 export function markRecordingError(id: string, message: string) {
@@ -905,7 +928,11 @@ export function deleteRecording(id: string) {
     return false
   }
 
-  db().prepare(`DELETE FROM recordings WHERE id = ?`).run(id)
+  db().transaction(() => {
+    retireChatSendsForRecording(recording.id, [recording.file_path, getRecordingShareFileInfo(recording).filePath])
+    db().prepare(`DELETE FROM recordings WHERE id = ?`).run(id)
+  })()
+  broadcastBackendEvent('chat-sends-updated', { resiNumber: recording.resi_number })
   const absolutePath = getUploadedFilePath(recording)
   if (fs.existsSync(absolutePath)) {
     fs.rmSync(absolutePath, { force: true })
@@ -1073,6 +1100,27 @@ const defaultShareFilePreparer: ShareFilePreparer = (id) =>
     mimeType: file.mimeType,
   }))
 
+function setShopeeWaitingForOrder(recordingId: string, waiting: boolean) {
+  const value = waiting ? 1 : 0
+  const result = db().prepare(
+    `UPDATE recordings SET shopee_waiting_for_order = ? WHERE id = ? AND shopee_waiting_for_order <> ?`,
+  ).run(value, recordingId, value)
+  if (result.changes) broadcastBackendEvent('recordings-updated', { recordingId, action: 'shopee-order-status' })
+}
+
+export async function queueShopeeProofAfterOrderImport(trackingNumbers: string[], prepareShareFile?: ShareFilePreparer) {
+  const resis = [...new Set(trackingNumbers.map((resi) => resi.trim().toLowerCase()).filter(Boolean))]
+  if (!resis.length) return
+  const waiting = db().prepare<{ resi_number: string }>(`
+    SELECT DISTINCT resi_number FROM recordings
+    WHERE status = 'completed' AND task_type = 'qc' AND shopee_waiting_for_order = 1
+      AND lower(resi_number) IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify(resis))
+  await Promise.all(waiting.map(({ resi_number }) => autoQueueShopeeProofForResi(resi_number, { prepareShareFile }).catch((error) => {
+    reportLastError(error instanceof Error ? error.message : 'Gagal menyiapkan bukti setelah sinkronisasi Shopee.')
+  })))
+}
+
 export function autoQueueShopeeProofForResi(
   resiNumber: string,
   options: { prepareShareFile?: ShareFilePreparer; recordingId?: string } = {},
@@ -1106,6 +1154,7 @@ export function autoQueueShopeeProofForResi(
     // Kalau belum, biarkan manual dari History karena butuh prompt username.
     const order = getShopeeOrderByResi(normalized)
     if (!order?.buyerUsername?.trim()) {
+      setShopeeWaitingForOrder(qcVideo.id, true)
       return
     }
 
@@ -1113,17 +1162,13 @@ export function autoQueueShopeeProofForResi(
       .prepare(
         `SELECT recording_id, status FROM recording_chat_sends
          WHERE lower(resi_number) = lower(?)
+           AND recording_id = ?
            AND task_type = 'qc'
            AND status IN ('pending', 'prepared', 'sent')
          ORDER BY updated_at DESC
          LIMIT 1`,
       )
-      .get(normalized) as { recording_id: string; status: string } | undefined
-
-    // Rekaman QC yang berbeda (mis. QC diulang) tidak memakai job lama.
-    if (existing && existing.recording_id !== qcVideo.id) {
-      return
-    }
+      .get(normalized, qcVideo.id) as { recording_id: string; status: string } | undefined
 
     // Jika QC sudah terkirim, packing menyusul sebagai job terpisah agar video QC
     // tidak terkirim ulang. Perubahan QC yang sudah dikirim tetap diabaikan.
@@ -1132,19 +1177,22 @@ export function autoQueueShopeeProofForResi(
         const { prepareBundledRecordingChatSend } = await import('./chatSendStore')
         await prepareBundledRecordingChatSend({
           recordingId: triggerRecording.id,
+          keepStatus: true,
           prepareShareFile: options.prepareShareFile ?? defaultShareFilePreparer,
         })
       }
+      setShopeeWaitingForOrder(qcVideo.id, false)
       return
     }
 
     const { prepareBundledRecordingChatSend } = await import('./chatSendStore')
     await prepareBundledRecordingChatSend({
       recordingId: qcVideo.id,
-      // Jika QC masih dalam antrean, foto/video packing ikut ke pesan awal.
-      keepStatus: Boolean(existing),
+      // Lampiran baru ikut ke pesan awal tanpa memulai ulang percobaan pengiriman.
+      keepStatus: true,
       prepareShareFile: options.prepareShareFile ?? defaultShareFilePreparer,
     })
+    setShopeeWaitingForOrder(qcVideo.id, false)
   })
 }
 
@@ -1155,40 +1203,9 @@ function finalizePendingRecording(
   const pendingPath = getPendingRecordingPath(recording.id)
   const finalPath = getUploadedFilePath(recording)
 
-  if (!fs.existsSync(pendingPath)) {
-    if (!fs.existsSync(finalPath)) {
-      throw new Error('Chunk sementara recording tidak ditemukan.')
-    }
-
-    const fileStats = fs.statSync(finalPath)
-    const endTime = payload.endTime ?? nowIso()
-    const durationSeconds = Math.max(1, Math.round((new Date(endTime).getTime() - new Date(recording.start_time).getTime()) / 1000))
-    const packingPay = recording.task_type === 'packing' ? resolvePackingPay(recording.resi_number) : null
-    const packingPayAmount = packingPay?.amount ?? null
-    const packingPayStatus = packingPay?.status ?? null
-    const packingPayBreakdown = packingPay?.breakdown ?? null
-    const packingPayRuleId = packingPay?.ruleId ?? null
-    const orderSnapshot = packingPay?.orderSnapshot ?? null
-    const orderNumber = packingPay?.orderNumber ?? null
-    const shippingChannel = packingPay?.shippingChannel ?? null
-
-    db().prepare(
-      `UPDATE recordings
-       SET end_time = ?, duration_seconds = ?, file_size_bytes = COALESCE(?, file_size_bytes), status = 'completed', note = COALESCE(?, note),
-           packing_pay_amount = COALESCE(?, packing_pay_amount), packing_pay_status = COALESCE(?, packing_pay_status),
-           packing_pay_breakdown = COALESCE(?, packing_pay_breakdown), packing_pay_rule_id = COALESCE(?, packing_pay_rule_id),
-           order_snapshot = COALESCE(?, order_snapshot), order_number = COALESCE(?, order_number), shipping_channel = COALESCE(?, shipping_channel), updated_at = ?
-       WHERE id = ?`,
-    ).run(endTime, durationSeconds, fileStats.size, payload.note ?? null, packingPayAmount, packingPayStatus, packingPayBreakdown, packingPayRuleId, orderSnapshot, orderNumber, shippingChannel, nowIso(), recording.id)
-
-    const finalized = getRecordingById(recording.id)
-    scheduleRecordingWatermark(finalized)
-    return finalized
-  }
-
-  fs.mkdirSync(path.dirname(finalPath), { recursive: true })
-  fs.renameSync(pendingPath, finalPath)
-  const fileStats = fs.statSync(finalPath)
+  const hasPending = fs.existsSync(pendingPath)
+  const fileStats = fs.statSync(hasPending ? pendingPath : finalPath, { throwIfNoEntry: false })
+  if (!fileStats?.isFile() || !fileStats.size) throw new Error('File recording belum tersimpan atau kosong.')
   const endTime = payload.endTime ?? nowIso()
   const durationSeconds = Math.max(1, Math.round((new Date(endTime).getTime() - new Date(recording.start_time).getTime()) / 1000))
   const packingPay = recording.task_type === 'packing' ? resolvePackingPay(recording.resi_number) : null
@@ -1200,15 +1217,40 @@ function finalizePendingRecording(
   const orderNumber = packingPay?.orderNumber ?? null
   const shippingChannel = packingPay?.shippingChannel ?? null
 
-  db().prepare(
-    `UPDATE recordings
-     SET end_time = ?, duration_seconds = ?, file_size_bytes = COALESCE(?, file_size_bytes), status = 'completed', note = COALESCE(?, note),
-         packing_pay_amount = COALESCE(?, packing_pay_amount), packing_pay_status = COALESCE(?, packing_pay_status),
-         packing_pay_breakdown = COALESCE(?, packing_pay_breakdown), packing_pay_rule_id = COALESCE(?, packing_pay_rule_id),
-         order_snapshot = COALESCE(?, order_snapshot), order_number = COALESCE(?, order_number), shipping_channel = COALESCE(?, shipping_channel), updated_at = ?
-     WHERE id = ?`,
-  ).run(endTime, durationSeconds, fileStats.size, payload.note ?? null, packingPayAmount, packingPayStatus, packingPayBreakdown, packingPayRuleId, orderSnapshot, orderNumber, shippingChannel, nowIso(), recording.id)
+  db().transaction(() => {
+    if (recording.task_type === 'packing') {
+      const qcId = getCompletedQcId(recording.resi_number)
+      if (!qcId || (recording.packing_qc_recording_id && recording.packing_qc_recording_id !== qcId)) {
+        throw new Error('QC belum tersedia atau sudah diganti. Scan lagi untuk membuat bukti packing baru.')
+      }
+    }
+    if (recording.replacement_recording_id) {
+      const completed = listRecordingsByResi(recording.resi_number).filter((record) => record.status === 'completed')
+      const original = completed.find((record) => record.id === recording.replacement_recording_id)
+      if (!original || original.task_type !== recording.task_type) {
+        throw new Error('Bukti lama sudah berubah. Scan ulang sebelum mengganti bukti.')
+      }
+      const isQc = recording.task_type === 'qc'
+      retireCompletedProofs(
+        isQc ? completed : [original],
+        isQc ? 'QC diulang. Rekaman sebelumnya tidak valid dan packing harus diulang.' : 'Bukti packing diganti.',
+      )
+    }
+    if (hasPending) {
+      fs.mkdirSync(path.dirname(finalPath), { recursive: true })
+      fs.renameSync(pendingPath, finalPath)
+    }
+    db().prepare(
+      `UPDATE recordings
+       SET end_time = ?, duration_seconds = ?, file_size_bytes = COALESCE(?, file_size_bytes), status = 'completed', note = COALESCE(?, note),
+           packing_pay_amount = COALESCE(?, packing_pay_amount), packing_pay_status = COALESCE(?, packing_pay_status),
+           packing_pay_breakdown = COALESCE(?, packing_pay_breakdown), packing_pay_rule_id = COALESCE(?, packing_pay_rule_id),
+           order_snapshot = COALESCE(?, order_snapshot), order_number = COALESCE(?, order_number), shipping_channel = COALESCE(?, shipping_channel), updated_at = ?
+       WHERE id = ?`,
+    ).run(endTime, durationSeconds, fileStats.size, payload.note ?? null, packingPayAmount, packingPayStatus, packingPayBreakdown, packingPayRuleId, orderSnapshot, orderNumber, shippingChannel, nowIso(), recording.id)
+  })()
 
+  if (recording.replacement_recording_id) broadcastBackendEvent('chat-sends-updated', { resiNumber: recording.resi_number })
   broadcastBackendEvent('recordings-updated', { recordingId: recording.id, action: 'finalized', resiNumber: recording.resi_number })
   const finalized = getRecordingById(recording.id)
   scheduleRecordingWatermark(finalized)

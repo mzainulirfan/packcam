@@ -20,7 +20,7 @@ import {
 import { Alert } from '../components/ui/alert'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
-import { readRecentShopeeChatSendsApi, readRecentShippingChatSendsApi, readServerAdminStatusApi, retryShopeeChatSendApi, retryShippingChatSendApi } from '@pakti/api-client'
+import { readRecentShopeeChatSendsApi, readRecentShippingChatSendsApi, readServerAdminStatusApi, resolveShopeeChatSendApi, retryShopeeChatSendApi, retryShippingChatSendApi } from '@pakti/api-client'
 import type { ChatSendStatus, RecordingChatSend, ShippingChatSend } from '@pakti/types'
 
 type AdminStatus = Awaited<ReturnType<typeof readServerAdminStatusApi>>
@@ -36,6 +36,9 @@ type QueueItem = {
   status: ChatSendStatus
   attempts: number
   errorMessage: string | null
+  deliveryState?: RecordingChatSend['deliveryState']
+  unconfirmedAttachmentPath?: string | null
+  messageSentAt?: string | null
 }
 
 const CHAT_SEND_STATUSES: ChatSendStatus[] = ['pending', 'prepared', 'sent', 'failed', 'cancelled']
@@ -72,6 +75,9 @@ export function ShopeePage() {
       status: job.status,
       attempts: job.attempts,
       errorMessage: job.errorMessage,
+      deliveryState: job.deliveryState,
+      unconfirmedAttachmentPath: job.unconfirmedAttachmentPath,
+      messageSentAt: job.messageSentAt,
     })),
     ...recentShippingChatSends.map((job): QueueItem => ({
       id: job.id,
@@ -166,9 +172,11 @@ export function ShopeePage() {
 
     window.addEventListener('pakti:chat-sends-updated', handleChatSendsUpdated)
     window.addEventListener('pakti:shipping-chat-sends-updated', handleShippingChatSendsUpdated)
+    window.addEventListener('focus', handleChatSendsUpdated)
     return () => {
       window.removeEventListener('pakti:chat-sends-updated', handleChatSendsUpdated)
       window.removeEventListener('pakti:shipping-chat-sends-updated', handleShippingChatSendsUpdated)
+      window.removeEventListener('focus', handleChatSendsUpdated)
     }
   }, [])
 
@@ -212,6 +220,25 @@ export function ShopeePage() {
       setRecentChatSends(await readRecentShopeeChatSendsApi(50))
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Gagal me-retry video chat.')
+    } finally {
+      setRetryingId(null)
+    }
+  }
+
+  async function handleResolveVideoChat(job: QueueItem, wasDelivered: boolean) {
+    if (retryingId) return
+    const proof = job.unconfirmedAttachmentPath?.split('/').pop() || 'semua lampiran job ini'
+    const question = wasDelivered
+      ? `Sudah melihat ${proof} terkirim ke @${job.buyerUsername} di Webchat?`
+      : `Sudah memastikan ${proof} belum terkirim ke @${job.buyerUsername}? Lampiran akan masuk antrean lagi.`
+    if (!window.confirm(question)) return
+    const messageSent = Boolean(job.messageSentAt) || window.confirm('Apakah teks pesan Pakti sudah terlihat terkirim di Webchat?')
+    setRetryingId(job.id)
+    try {
+      await resolveShopeeChatSendApi(job.id, wasDelivered, messageSent)
+      setRecentChatSends(await readRecentShopeeChatSendsApi(50))
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : 'Gagal mencatat hasil pemeriksaan.')
     } finally {
       setRetryingId(null)
     }
@@ -278,7 +305,7 @@ export function ShopeePage() {
           <div><h2 className="text-[16px] font-semibold text-[#000000]">Chat Queue</h2><p className="mt-1 text-[12px] text-[#a39e98]">{activeTotal} jobs dalam antrean filter saat ini.</p></div>
           <span className="inline-flex items-center rounded-full border border-[#dddddd] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0075de]">{activeTotal} jobs</span>
         </div>
-        <QueueTable jobs={pagedQueueItems} retryingId={retryingId} onRetryVideo={handleRetryVideoChat} onRetryShipping={handleRetryShippingChat} />
+        <QueueTable jobs={pagedQueueItems} retryingId={retryingId} onRetryVideo={handleRetryVideoChat} onRetryShipping={handleRetryShippingChat} onResolveVideo={handleResolveVideoChat} />
         {activeTotal > QUEUE_PAGE_SIZE ? <PaginationControls page={Math.min(queuePage, pageCount)} pageCount={pageCount} total={activeTotal} pageSize={QUEUE_PAGE_SIZE} onPageChange={setQueuePage} onPrevious={() => setQueuePage((current) => Math.max(1, current - 1))} onNext={() => setQueuePage((current) => Math.min(pageCount, current + 1))} /> : null}
       </section>
     </div>
@@ -332,11 +359,13 @@ function QueueTable({
   retryingId,
   onRetryVideo,
   onRetryShipping,
+  onResolveVideo,
 }: {
   jobs: QueueItem[]
   retryingId: string | null
   onRetryVideo: (id: string) => Promise<void>
   onRetryShipping: (id: string) => Promise<void>
+  onResolveVideo: (job: QueueItem, wasDelivered: boolean) => Promise<void>
 }) {
   return (
     <div className="overflow-x-auto scrollbar-thin">
@@ -358,12 +387,20 @@ function QueueTable({
               <Td className="max-w-[340px] text-[#615d59]"><span className="block truncate" title={job.message}>{job.message}</span></Td>
               <Td>
                 <div className="grid justify-items-start gap-1">
-                  <StatusBadge status={job.status} />
+                  {job.deliveryState === 'sending' ? <span>Sedang dikirim</span>
+                    : job.deliveryState === 'unconfirmed' ? <span>Perlu verifikasi di Webchat</span>
+                      : <StatusBadge status={job.status} />}
+                  {job.unconfirmedAttachmentPath ? <span className="max-w-[280px] break-all text-[11px]">{job.unconfirmedAttachmentPath.split('/').pop()}</span> : null}
                   {job.errorMessage ? <span className="max-w-[280px] text-[11px] leading-4 text-[#a33b32]" title={job.errorMessage}>{job.errorMessage}</span> : null}
                 </div>
               </Td>
               <Td className="text-right">
-                {job.status === 'failed' || job.status === 'cancelled' ? (
+                {job.deliveryState === 'unconfirmed' ? (
+                  <div className="flex flex-wrap justify-end gap-1">
+                    <Button type="button" variant="outline" size="sm" disabled={retryingId === job.id} onClick={() => void onResolveVideo(job, true)}>Sudah terkirim</Button>
+                    <Button type="button" variant="outline" size="sm" disabled={retryingId === job.id} onClick={() => void onResolveVideo(job, false)}>Belum terkirim</Button>
+                  </div>
+                ) : !job.deliveryState && (job.status === 'failed' || job.status === 'cancelled') ? (
                   <Button
                     type="button"
                     variant="outline"

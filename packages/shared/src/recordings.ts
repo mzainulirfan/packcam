@@ -1,4 +1,4 @@
-import type { AppSettings, PackingPayStatus, RecordingMediaType, RecordingStatus, RecordingRow, WorkTask } from '@pakti/types'
+import type { AppSettings, PackingPayStatus, RecordingChatSend, RecordingMediaType, RecordingStatus, RecordingRow, WorkTask } from '@pakti/types'
 import { buildRecordingFileName, buildDailyVideoPath } from '@pakti/shared/videoPath'
 import {
   createServerRecordingDraftApi,
@@ -41,6 +41,47 @@ export type LocalRecordingRecord = {
   shareFilePath: string | null
   shareFileMimeType: string | null
   shareFileReady: boolean
+  shopeeWaitingForOrder?: boolean
+}
+
+export function mapChatSendsByRecordingId(
+  records: ReadonlyArray<Pick<RecordingRow, 'id' | 'resiNumber' | 'filePath' | 'shareFilePath'>>,
+  sends: readonly RecordingChatSend[],
+) {
+  const byResi = new Map<string, RecordingChatSend[]>()
+  for (const send of sends) {
+    const resi = send.resiNumber.trim().toLowerCase()
+    const entries = byResi.get(resi)
+    if (entries) entries.push(send)
+    else byResi.set(resi, [send])
+  }
+
+  const normalizePath = (filePath: string | null | undefined) => filePath?.trim().replaceAll('\\', '/').replace(/^\/+/, '') ?? ''
+  const byRecordingId = new Map<string, RecordingChatSend>()
+  for (const record of records) {
+    const candidates = byResi.get(record.resiNumber.trim().toLowerCase())
+    if (!candidates) continue
+
+    const filePaths = new Set([normalizePath(record.filePath), normalizePath(record.shareFilePath)].filter(Boolean))
+    for (const send of candidates) {
+      const matches = send.recordingId === record.id ||
+        filePaths.has(normalizePath(send.videoFilePath)) ||
+        send.attachments?.some((attachment) => filePaths.has(normalizePath(attachment.filePath)))
+      if (!matches) continue
+
+      const current = byRecordingId.get(record.id)
+      const attachmentConfirmed = send.confirmedAttachmentPaths?.some((filePath) => filePaths.has(normalizePath(filePath)))
+      const sent = send.status === 'sent' || Boolean(attachmentConfirmed)
+      const currentSent = current?.status === 'sent'
+      if (!current || (sent && !currentSent) || (sent === currentSent && send.updatedAt > current.updatedAt)) {
+        byRecordingId.set(record.id, attachmentConfirmed && send.status !== 'sent'
+          ? { ...send, status: 'sent', deliveryState: undefined }
+          : send)
+      }
+    }
+  }
+
+  return byRecordingId
 }
 
 const recordingCache: LocalRecordingRecord[] = []

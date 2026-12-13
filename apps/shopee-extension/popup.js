@@ -1,351 +1,281 @@
 const DEFAULT_API_BASE_URL = 'https://api-pakti.zakado.id'
+const SHOPEE_ROOT = 'https://seller.shopee.co.id'
+const SHOPEE_ORDER_SYNC_URL = `${SHOPEE_ROOT}/portal/sale/order?type=toship&source=processed`
+const SHOPEE_SHIPPING_CHAT_URL = `${SHOPEE_ROOT}/portal/sale/order?type=shipping`
 
 const apiBaseUrlInput = document.querySelector('#apiBaseUrl')
 const apiKeyInput = document.querySelector('#apiKey')
+const configPanel = document.querySelector('#configPanel')
+const configForm = document.querySelector('#configForm')
+const configHint = document.querySelector('#configHint')
+const settingsError = document.querySelector('#settingsError')
+const toggleKeyButton = document.querySelector('#toggleKeyButton')
 const saveButton = document.querySelector('#saveButton')
 const syncButton = document.querySelector('#syncButton')
 const prepareShippingChatsButton = document.querySelector('#prepareShippingChatsButton')
 const autoPrepareButton = document.querySelector('#autoPrepareButton')
 const loadChatJobsButton = document.querySelector('#loadChatJobsButton')
-const chatJobSelect = document.querySelector('#chatJobSelect')
 const prepareChatButton = document.querySelector('#prepareChatButton')
 const reloadTabButton = document.querySelector('#reloadTabButton')
 const retryFailedButton = document.querySelector('#retryFailedButton')
-const openOrderPageButton = document.querySelector('#openOrderPageButton')
-const openShippingPageButton = document.querySelector('#openShippingPageButton')
-const openWebchatButton = document.querySelector('#openWebchatButton')
-const toggleKeyButton = document.querySelector('#toggleKeyButton')
-const pageModeText = document.querySelector('#pageModeText')
-const pageModeBadge = document.querySelector('#pageModeBadge')
-const orderPanel = document.querySelector('#orderPanel')
 const webchatPanel = document.querySelector('#webchatPanel')
+const orderPanel = document.querySelector('#orderPanel')
+const startPanel = document.querySelector('#startPanel')
+const toolsPanel = document.querySelector('#toolsPanel')
+const routeButtons = document.querySelectorAll('[data-route]')
+const chatJobList = document.querySelector('#chatJobList')
+const chatJobOptions = document.querySelector('#chatJobOptions')
+const queueCount = document.querySelector('#queueCount')
+const queueEmpty = document.querySelector('#queueEmpty')
+const statusPanel = document.querySelector('#statusPanel')
 const statusText = document.querySelector('#statusText')
-const configPanel = document.querySelector('#configPanel')
-const configHint = document.querySelector('#configHint')
+
 let pendingChatJobs = []
-const SHOPEE_ORDER_SYNC_URL = 'https://seller.shopee.co.id/portal/sale/order?type=toship&source=processed'
-const SHOPEE_SHIPPING_CHAT_URL = 'https://seller.shopee.co.id/portal/sale/order?type=shipping'
+let pageMode = 'loading'
+let busy = false
+let activeTabUrl = ''
 
-function setStatus(value) {
-  statusText.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
-}
-
-function updatePaktiOrderSyncBadge(state) {
-  try {
-    void chrome.runtime
-      .sendMessage({ type: 'PAKTI_ORDER_SYNC_BADGE', state })
-      .catch(() => undefined)
-  } catch {
-    // Abaikan bila service worker extension belum siap.
-  }
-}
-
-function normalizeBaseUrl(value) {
-  return (value || DEFAULT_API_BASE_URL).trim().replace(/\/+$/, '')
-}
-
-function isShopeeShippingOrderUrl(value) {
-  return isShopeeOrderUrl(value, 'shipping')
-}
-
-function isShopeeProcessedToShipOrderUrl(value) {
-  try {
-    const url = new URL(value || '')
-    return (
-      isShopeeSellerHostname(url.hostname) &&
-      url.pathname === '/portal/sale/order' &&
-      url.searchParams.get('type') === 'toship' &&
-      url.searchParams.get('source') === 'processed'
-    )
-  } catch {
-    return false
-  }
-}
-
-function isShopeeOrderUrl(value, expectedType = null) {
-  try {
-    const url = new URL(value || '')
-    if (!isShopeeSellerHostname(url.hostname) || url.pathname !== '/portal/sale/order') return false
-    return expectedType ? url.searchParams.get('type') === expectedType : true
-  } catch {
-    return false
-  }
+function setStatus(message, tone = 'info') {
+  statusText.textContent = message
+  statusPanel.dataset.tone = tone
+  statusPanel.hidden = !message
 }
 
 function isShopeeSellerHostname(hostname) {
   return hostname === 'seller.shopee.co.id' || hostname === 'seller.shopee.com'
 }
 
-function isShopeeWebchatUrl(value) {
+function getPageMode(value) {
   try {
-    const url = new URL(value || '')
-    return isShopeeSellerHostname(url.hostname) && url.pathname.startsWith('/new-webchat/')
-  } catch {
-    return false
-  }
-}
-
-function getShopeeWebchatUrl(value) {
-  try {
-    const url = new URL(value || '')
+    const url = new URL(value)
     if (isShopeeSellerHostname(url.hostname)) {
-      return `${url.protocol}//${url.host}/new-webchat/conversations`
+      if (url.pathname.startsWith('/new-webchat/')) return 'webchat'
+      if (url.pathname === '/portal/sale/order') {
+        const type = url.searchParams.get('type')
+        if (type === 'shipping') return 'shipping'
+        if (type === 'toship') return url.searchParams.get('source') === 'processed' ? 'toship' : 'toship-watch'
+        return 'order-other'
+      }
+      return 'seller-other'
     }
   } catch {
-    // ignore
+    // A tab without a readable URL has no Shopee actions.
   }
-
-  return 'https://seller.shopee.co.id/new-webchat/conversations'
+  return 'unsupported'
 }
 
-function getPageMode(value) {
-  if (isShopeeWebchatUrl(value)) return { key: 'webchat', label: 'Webchat — siap kirim', tone: 'ok' }
-  if (isShopeeShippingOrderUrl(value)) return { key: 'shipping', label: 'Pesanan Dikirim', tone: 'ok' }
-  if (isShopeeProcessedToShipOrderUrl(value)) return { key: 'toship', label: 'Siap Dikirim', tone: 'ok' }
-  if (isShopeeOrderUrl(value, 'toship')) return { key: 'toship-watch', label: 'Pantau status proses', tone: 'ok' }
-  if (isShopeeOrderUrl(value)) return { key: 'order-other', label: 'Halaman order lain', tone: 'warn' }
-  try {
-    const url = new URL(value || '')
-    if (isShopeeSellerHostname(url.hostname)) return { key: 'seller-other', label: 'Halaman seller lain', tone: 'warn' }
-  } catch {
-    // ignore
-  }
-  return { key: 'unsupported', label: 'Bukan halaman Shopee', tone: 'bad' }
+const pageModes = {
+  webchat: { label: 'Shopee Webchat', tone: 'ok' },
+  shipping: { label: 'Pesanan Dikirim', tone: 'ok' },
+  toship: { label: 'Siap Dikirim · Telah Diproses', tone: 'ok' },
+  'toship-watch': { label: 'Siap Dikirim', tone: 'ok' },
+  'order-other': { label: 'Daftar pesanan Shopee', tone: 'warn' },
+  'seller-other': { label: 'Shopee Seller Center', tone: 'warn' },
+  unsupported: { label: 'Di luar Shopee', tone: 'neutral' },
+  unavailable: { label: 'Tab tidak terbaca', tone: 'warn' },
 }
 
 function applyPageMode(mode) {
-  const onOrderPage = mode.key === 'toship' || mode.key === 'toship-watch' || mode.key === 'shipping' || mode.key === 'order-other'
-  const onWebchat = mode.key === 'webchat'
-  syncButton.disabled = mode.key !== 'toship'
-  prepareShippingChatsButton.disabled = mode.key !== 'shipping'
-  for (const button of [autoPrepareButton, loadChatJobsButton, prepareChatButton]) {
-    button.disabled = !onWebchat
-  }
-  orderPanel?.classList.toggle('is-inactive', !onOrderPage)
-  webchatPanel?.classList.toggle('is-inactive', !onWebchat)
-  pageModeText.textContent = mode.label
-  if (pageModeBadge) {
-    pageModeBadge.textContent = mode.label
-    pageModeBadge.dataset.tone = mode.tone
-  }
-}
+  pageMode = mode
+  const onWebchat = mode === 'webchat'
+  const onOrderPage = ['toship', 'toship-watch', 'shipping', 'order-other'].includes(mode)
+  webchatPanel.hidden = !onWebchat
+  orderPanel.hidden = !onOrderPage
+  startPanel.hidden = onWebchat || onOrderPage
+  toolsPanel.hidden = !onWebchat && !onOrderPage && mode !== 'seller-other'
+  autoPrepareButton.hidden = !onWebchat
+  retryFailedButton.hidden = !onWebchat
+  syncButton.hidden = mode !== 'toship'
+  prepareShippingChatsButton.hidden = mode !== 'shipping'
 
-function isMissingContentScriptError(error) {
-  return error instanceof Error && error.message.toLowerCase().includes('receiving end does not exist')
-}
-
-function isBuyerNotFoundMessage(value) {
-  return /percakapan shopee untuk .+ tidak ditemukan/i.test(String(value || ''))
-}
-
-function formatChatJobLabel(job) {
-  return `${job.buyerUsername} | ${job.orderNumber || '-'} | ${job.resiNumber} | ${job.status}`
-}
-
-function renderChatJobs(jobs) {
-  pendingChatJobs = jobs
-  chatJobSelect.replaceChildren()
-
-  if (jobs.length === 0) {
-    const option = document.createElement('option')
-    option.value = ''
-    option.textContent = 'Tidak ada pending job'
-    chatJobSelect.append(option)
-    chatJobSelect.disabled = true
-    return
+  const activeRoute = mode === 'toship-watch' ? 'toship' : mode
+  for (const button of routeButtons) {
+    if (button.dataset.route === activeRoute) button.setAttribute('aria-current', 'page')
+    else button.removeAttribute('aria-current')
   }
 
-  for (const job of jobs) {
-    const option = document.createElement('option')
-    option.value = job.id
-    option.textContent = formatChatJobLabel(job)
-    chatJobSelect.append(option)
-  }
+  document.querySelector('#pageModeText').textContent = pageModes[mode].label
+  document.querySelector('#pageModeBadge').dataset.tone = pageModes[mode].tone
 
-  chatJobSelect.disabled = false
+  if (onOrderPage) {
+    document.querySelector('#orderTitle').textContent = mode === 'shipping' ? 'Chat pengiriman' : 'Sinkron pesanan'
+    const description = {
+      toship: 'Ambil pesanan berstatus Telah Diproses dari halaman ini ke Pakti.',
+      'toship-watch': 'Buka Siap Dikirim dari navigasi untuk masuk ke Telah Diproses dan sinkron manual.',
+      shipping: 'Masukkan pesanan yang memenuhi syarat dari halaman ini ke antrean chat pengiriman.',
+      'order-other': 'Pilih Siap Dikirim untuk sinkron manual atau Pesanan Dikirim untuk menyiapkan chat pengiriman.',
+    }
+    document.querySelector('#orderDescription').textContent = description[mode]
+  }
+  updateControls()
+}
+
+function updateControls() {
+  const webchatReady = pageMode === 'webchat' && !busy
+  chatJobList.disabled = !webchatReady
+  loadChatJobsButton.disabled = !webchatReady
+  autoPrepareButton.disabled = !webchatReady
+  retryFailedButton.disabled = !webchatReady
+  prepareChatButton.disabled = !webchatReady || !getSelectedChatJob()
+  syncButton.disabled = busy || pageMode !== 'toship'
+  prepareShippingChatsButton.disabled = busy || pageMode !== 'shipping'
+  reloadTabButton.disabled = busy || toolsPanel.hidden
+}
+
+async function runAction(action) {
+  if (busy) return
+  busy = true
+  updateControls()
+  try {
+    await action()
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : 'Tindakan gagal dijalankan.', 'error')
+  } finally {
+    busy = false
+    updateControls()
+  }
 }
 
 function getSelectedChatJob() {
-  const selectedId = chatJobSelect.value
-  return pendingChatJobs.find((job) => job.id === selectedId) || pendingChatJobs[0] || null
+  const id = chatJobOptions.querySelector('input:checked')?.value
+  return pendingChatJobs.find((job) => job.id === id) ?? null
+}
+
+function renderChatJobs(jobs) {
+  const previousSelection = getSelectedChatJob()?.id
+  pendingChatJobs = jobs
+  const selectedId = jobs.some((job) => job.id === previousSelection) ? previousSelection : jobs[0]?.id
+  chatJobOptions.replaceChildren()
+  queueCount.hidden = false
+  queueCount.textContent = jobs.length === 50 ? '50 ditampilkan' : `${jobs.length} menunggu`
+  queueEmpty.hidden = jobs.length > 0
+  queueEmpty.textContent = 'Antrean bukti kosong.'
+  chatJobList.hidden = jobs.length === 0
+
+  for (const job of jobs) {
+    const label = document.createElement('label')
+    label.className = 'job-option'
+    const input = document.createElement('input')
+    input.type = 'radio'
+    input.name = 'chatJob'
+    input.value = job.id
+    input.checked = job.id === selectedId
+    const content = document.createElement('span')
+    content.className = 'job-content'
+
+    const buyer = document.createElement('strong')
+    buyer.className = 'job-buyer'
+    buyer.textContent = job.buyerUsername ? `@${job.buyerUsername}` : 'Pembeli belum tersedia'
+
+    const stage = document.createElement('span')
+    stage.className = 'job-state'
+    const task = job.taskType === 'packing' ? 'Packing' : 'QC'
+    stage.textContent = job.status === 'failed' ? `${task} · ulang` : task
+    if (job.status === 'failed') stage.dataset.tone = 'warn'
+
+    const meta = document.createElement('span')
+    meta.className = 'job-meta'
+    meta.textContent = [job.resiNumber, job.orderNumber].filter(Boolean).join(' · ')
+    meta.title = meta.textContent
+
+    content.append(buyer, stage, meta)
+    label.append(input, content)
+    chatJobOptions.append(label)
+  }
+
+  updateControls()
+}
+
+function normalizeBaseUrl(value) {
+  return (value || DEFAULT_API_BASE_URL).trim().replace(/\/+$/, '')
 }
 
 async function readConfig() {
-  const stored = await chrome.storage.sync.get({
-    apiBaseUrl: DEFAULT_API_BASE_URL,
-    apiKey: '',
-  })
-
-  return {
-    apiBaseUrl: normalizeBaseUrl(stored.apiBaseUrl),
-    apiKey: stored.apiKey || '',
-  }
+  const stored = await chrome.storage.sync.get({ apiBaseUrl: DEFAULT_API_BASE_URL, apiKey: '' })
+  return { apiBaseUrl: normalizeBaseUrl(stored.apiBaseUrl), apiKey: stored.apiKey || '' }
 }
 
-async function saveConfig() {
-  const config = {
-    apiBaseUrl: normalizeBaseUrl(apiBaseUrlInput.value),
-    apiKey: apiKeyInput.value.trim(),
-  }
+function setKeyVisibility(showing) {
+  apiKeyInput.type = showing ? 'text' : 'password'
+  toggleKeyButton.textContent = showing ? 'Sembunyikan' : 'Tampilkan'
+  toggleKeyButton.setAttribute('aria-pressed', String(showing))
+  toggleKeyButton.setAttribute('aria-label', showing ? 'Sembunyikan kunci API' : 'Tampilkan kunci API')
+}
 
-  await chrome.storage.sync.set(config)
-  if (configPanel) configPanel.open = false
-  if (configHint) configHint.textContent = config.apiKey ? 'tersimpan' : 'belum diisi'
-  setStatus('Config saved.')
-  return config
+async function openSettings() {
+  const config = await readConfig()
+  apiBaseUrlInput.value = config.apiBaseUrl
+  apiKeyInput.value = config.apiKey
+  configHint.textContent = config.apiKey ? 'Kunci API tersimpan.' : 'Isi kunci jika backend memerlukan autentikasi extension.'
+  settingsError.hidden = true
+  setKeyVisibility(false)
+  configPanel.showModal()
+}
+
+async function saveSettings(event) {
+  event.preventDefault()
+  saveButton.disabled = true
+  settingsError.hidden = true
+  try {
+    const apiBaseUrl = normalizeBaseUrl(apiBaseUrlInput.value)
+    const url = new URL(apiBaseUrl)
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new Error('Gunakan alamat HTTP atau HTTPS tanpa kredensial, parameter, atau fragmen.')
+    }
+    await chrome.storage.sync.set({ apiBaseUrl, apiKey: apiKeyInput.value.trim() })
+    configPanel.close()
+    setStatus('Pengaturan tersimpan.', 'success')
+    if (pageMode === 'webchat') void loadPendingChatJobs(true)
+  } catch (error) {
+    settingsError.textContent = error instanceof Error ? error.message : 'Pengaturan gagal disimpan.'
+    settingsError.hidden = false
+  } finally {
+    saveButton.disabled = false
+  }
 }
 
 async function getActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
-  if (!tab?.id) {
-    throw new Error('Tab aktif tidak ditemukan.')
-  }
-
+  if (!tab?.id) throw new Error('Tab aktif tidak ditemukan.')
   return tab
 }
 
-async function extractOrdersFromPage() {
-  const tab = await getActiveTab()
-
+async function openRoute(mode, url) {
   try {
-    const response = await chrome.tabs.sendMessage(tab.id, { type: 'PAKTI_EXTRACT_SHOPEE_ORDERS' })
-    if (!response?.ok) {
-      throw new Error(response?.error || 'Extractor tidak mengembalikan data.')
-    }
-
-    return response.orders || []
-  } catch (error) {
-    throw new Error(
-      error instanceof Error
-        ? `Gagal extract. Pastikan tab aktif adalah Shopee Seller order page. ${error.message}`
-        : 'Gagal extract order Shopee.',
-    )
-  }
-}
-
-async function syncOrders() {
-  syncButton.disabled = true
-  let syncStarted = false
-  try {
-    const config = await saveConfig()
-    const tab = await getActiveTab()
-    if (!isShopeeProcessedToShipOrderUrl(tab.url)) {
-      setStatus(`Buka tab Shopee Siap Dikirim terlebih dulu: ${SHOPEE_ORDER_SYNC_URL}`)
-      return
-    }
-
-    setStatus('Extracting orders from current tab...')
-
-    const orders = await extractOrdersFromPage()
-    if (orders.length === 0) {
-      setStatus('Tidak ada order yang bisa diextract dari halaman ini.')
-      return
-    }
-
-    setStatus(`Syncing ${orders.length} order...`)
-    syncStarted = true
-    updatePaktiOrderSyncBadge('syncing')
-    const response = await fetch(`${config.apiBaseUrl}/api/import/shopee/orders`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(config.apiKey ? { 'X-Pakti-Extension-Key': config.apiKey } : {}),
-      },
-      body: JSON.stringify({ orders }),
+    const tabs = await chrome.tabs.query({
+      url: ['https://seller.shopee.co.id/*', 'https://seller.shopee.com/*'],
     })
-
-    const payload = await response.json().catch(() => null)
-    if (!response.ok || !payload?.ok) {
-      if (response.status === 401) {
-        throw new Error(
-          config.apiKey
-            ? 'Autentikasi extension gagal. Periksa Extension API Key di popup dan samakan dengan SHOPEE_EXTENSION_API_KEY di backend.'
-            : 'Sesi Pakti tidak tersedia. Isi Extension API Key di popup extension dengan nilai SHOPEE_EXTENSION_API_KEY di backend.',
-        )
-      }
-      throw new Error(payload?.error || `Sync failed: ${response.status}`)
+    const existing = tabs.find((tab) => tab.active && getPageMode(tab.url) === mode)
+      ?? tabs.find((tab) => getPageMode(tab.url) === mode)
+    if (existing?.id) {
+      await chrome.tabs.update(existing.id, { active: true })
+      if (existing.windowId) await chrome.windows.update(existing.windowId, { focused: true }).catch(() => undefined)
+    } else {
+      await chrome.tabs.create({ url })
     }
-
-    const result = payload.data || {}
-    const imported = result.imported ?? 0
-    const updated = result.updated ?? 0
-    const skipped = result.skipped ?? 0
-    setStatus(`Tersync ${orders.length} order: ${imported} baru, ${updated} update, ${skipped} dilewati.`)
-    updatePaktiOrderSyncBadge('success')
   } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Sync gagal.')
-    if (syncStarted) updatePaktiOrderSyncBadge('error')
-  } finally {
-    syncButton.disabled = false
+    setStatus(error instanceof Error ? error.message : 'Halaman Shopee gagal dibuka.', 'error')
   }
 }
 
-async function prepareShippingChats() {
-  prepareShippingChatsButton.disabled = true
+function webchatUrl() {
   try {
-    await saveConfig()
-    const tab = await getActiveTab()
-    if (!isShopeeShippingOrderUrl(tab.url)) {
-      setStatus(`Buka tab Shopee Pesanan Dikirim terlebih dulu: ${SHOPEE_SHIPPING_CHAT_URL}`)
-      return
-    }
-
-    let response
-    try {
-      response = await chrome.tabs.sendMessage(tab.id, { type: 'PAKTI_PREPARE_VISIBLE_SHIPPING_CHATS' })
-    } catch (msgError) {
-      if (isMissingContentScriptError(msgError)) {
-        setStatus('Tab Shopee perlu di-reload terlebih dulu. Tekan F5 di tab Pesanan Dikirim, lalu coba lagi.')
-        return
-      }
-      throw msgError
-    }
-
-    if (!response?.ok) {
-      throw new Error(response?.error || 'Extension gagal menyiapkan shipping chat.')
-    }
-
-    const data = response.data || {}
-    const newlyCreated = (data.created || []).map((item) => ({
-      orderNumber: item.orderNumber,
-      buyerUsername: item.buyerUsername,
-      status: item.status,
-    }))
-
-    const alreadyQueued = (data.skipped || [])
-      .filter((item) => item.reason && item.reason.startsWith('Shipping chat sudah'))
-      .map((item) => ({
-        orderNumber: item.orderNumber,
-        status: item.reason.replace('Shipping chat sudah ', '').replace('.', ''),
-      }))
-
-    const activeOrders = [...newlyCreated, ...alreadyQueued]
-    const skippedOthers = (data.skipped || []).filter((item) => !item.reason || !item.reason.startsWith('Shipping chat sudah'))
-
-    if (activeOrders.length === 0) {
-      const hint = skippedOthers.length > 0
-        ? `Dilewati ${skippedOthers.length}: ${skippedOthers.slice(0, 3).map((item) => `${item.orderNumber || '?'} (${item.reason || 'tanpa alasan'})`).join('; ')}. Sync order dulu atau pastikan ada aktivitas packing hari ini.`
-        : 'Pesanan pada halaman ini tidak memiliki rekaman/scan hari ini.'
-      setStatus(`Tidak ada pesanan aktif hari ini yang perlu disiapkan. ${hint}`)
-      return
-    }
-
-    let statusLine = `Siap: ${activeOrders.length} pesanan masuk antrean chat. Buka Shopee Webchat untuk pengiriman otomatis.`
-    if (skippedOthers.length > 0) {
-      statusLine += ` Dilewati ${skippedOthers.length} (tanpa aktivitas/username): sync order dulu bila kurang.`
-    }
-    setStatus(statusLine)
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Gagal menyiapkan shipping chat.')
-  } finally {
-    prepareShippingChatsButton.disabled = false
+    const url = new URL(activeTabUrl)
+    if (isShopeeSellerHostname(url.hostname)) return `${url.origin}/new-webchat/conversations`
+  } catch {
+    // Use the Indonesian Seller Center when no Shopee tab is active.
   }
+  return `${SHOPEE_ROOT}/new-webchat/conversations`
+}
+
+function updatePaktiOrderSyncBadge(state) {
+  void chrome.runtime.sendMessage({ type: 'PAKTI_ORDER_SYNC_BADGE', state }).catch(() => undefined)
 }
 
 async function requestApi(path, config, init = {}) {
   const response = await fetch(`${config.apiBaseUrl}${path}`, {
     ...init,
+    signal: AbortSignal.timeout(init.method === 'POST' ? 120000 : 15000),
     credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
@@ -357,231 +287,193 @@ async function requestApi(path, config, init = {}) {
 
   if (!response.ok || !payload?.ok) {
     if (response.status === 401) {
-      throw new Error(
-        config.apiKey
-          ? 'Autentikasi extension gagal. Periksa Extension API Key di popup dan samakan dengan SHOPEE_EXTENSION_API_KEY di backend.'
-          : 'Sesi Pakti tidak tersedia. Isi Extension API Key di popup extension dengan nilai SHOPEE_EXTENSION_API_KEY di backend.',
-      )
+      throw new Error(config.apiKey
+        ? 'Kunci API ditolak. Periksa nilainya di Pengaturan.'
+        : 'Sesi Pakti tidak tersedia. Masuk ke Pakti atau isi kunci API di Pengaturan.')
     }
-    throw new Error(payload?.error || `Request failed: ${response.status}`)
+    throw new Error(payload?.error || `Permintaan ke Pakti gagal (HTTP ${response.status}).`)
   }
 
   return payload.data
 }
 
-function buildChatMessage(job) {
-  return job.messageTemplate || `Halo kak ${job.buyerUsername || ''}, berikut video dokumentasi paket untuk pesanan ${job.orderNumber || '-'} resi ${job.resiNumber}.`
-}
-
-async function loadPendingChatJobs() {
-  loadChatJobsButton.disabled = true
-  try {
-    const config = await saveConfig()
-    setStatus('Memuat antrean chat...')
-    const jobs = await requestApi('/api/chat-sends/pending', config)
-    renderChatJobs(jobs)
-    setStatus(jobs.length === 0 ? 'Antrean kosong — tidak ada chat menunggu.' : `${jobs.length} chat menunggu dikirim.`)
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Gagal memuat pending chat.')
-  } finally {
-    loadChatJobsButton.disabled = false
+async function requestActiveTab(mode, message) {
+  const tab = await getActiveTab()
+  if (getPageMode(tab.url) !== mode) {
+    throw new Error('Buka halaman Shopee yang sesuai, lalu coba lagi.')
   }
-}
 
-async function autoPrepareReadyVideoChats() {
-  autoPrepareButton.disabled = true
+  let response
   try {
-    const config = await saveConfig()
-    setStatus('Menyiapkan job video chat dari recording packing hari ini...')
-    const result = await requestApi('/api/chat-sends/auto-prepare-ready', config, {
-      method: 'POST',
-      body: JSON.stringify({ limit: 5, taskType: 'packing' }),
-    })
-    const jobs = await requestApi('/api/chat-sends/pending', config)
-    renderChatJobs(jobs)
-    const created = result?.created?.length || 0
-    const skipped = result?.skipped?.length || 0
-    const failed = result?.failed?.length || 0
-    setStatus(`Video hari ini disiapkan: ${created} baru${skipped ? `, ${skipped} dilewati` : ''}${failed ? `, ${failed} gagal` : ''}. Total antrean: ${jobs.length}.`)
+    response = await chrome.tabs.sendMessage(tab.id, message)
   } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Auto prepare video chat gagal.')
-  } finally {
-    autoPrepareButton.disabled = false
-  }
-}
-
-async function prepareShopeeChat() {
-  prepareChatButton.disabled = true
-  try {
-    const config = await saveConfig()
-    if (pendingChatJobs.length === 0) {
-      renderChatJobs(await requestApi('/api/chat-sends/pending', config))
+    if (error instanceof Error && /receiving end does not exist|context invalidated/i.test(error.message)) {
+      throw new Error('Muat ulang tab Shopee melalui Alat operasional, lalu coba lagi.')
     }
+    throw error
+  }
+  if (!response?.ok) throw new Error(response?.error || 'Tab Shopee gagal merespons.')
+  return response
+}
 
-    const job = getSelectedChatJob()
-    if (!job) {
-      setStatus('Tidak ada job Shopee Chat pending.')
+async function syncOrders() {
+  await runAction(async () => {
+    setStatus('Membaca pesanan di tab aktif…')
+    const { orders = [] } = await requestActiveTab('toship', { type: 'PAKTI_EXTRACT_SHOPEE_ORDERS' })
+    if (orders.length === 0) {
+      setStatus('Tidak ada pesanan yang bisa dibaca pada halaman ini.')
       return
     }
 
-    const message = buildChatMessage(job)
-    const tab = await ensureWebchatTab()
-    const response = await sendMessageReady(tab.id, {
-      type: 'PAKTI_PREPARE_SHOPEE_CHAT',
-      job: { ...job, message },
-    })
-    if (!response?.ok || !response?.sent) {
-      const nextStatus = isBuyerNotFoundMessage(response?.error) ? 'cancelled' : 'failed'
-      await requestApi(`/api/chat-sends/${encodeURIComponent(job.id)}/${nextStatus}`, config, {
-        method: 'POST',
-        body: JSON.stringify({ error: response?.error || 'Extension gagal mengirim Shopee Webchat.' }),
-      })
-      throw new Error(response?.error || 'Extension gagal mengirim Shopee Webchat.')
-    }
-
-    // prepared_at diisi otomatis oleh endpoint sent — cukup 1 call.
-    const sentJob = await requestApi(`/api/chat-sends/${encodeURIComponent(job.id)}/sent`, config, { method: 'POST' })
-    renderChatJobs(pendingChatJobs.filter((current) => current.id !== job.id))
-    setStatus(`Terkirim ke ${sentJob.buyerUsername || '-'} (resi ${sentJob.resiNumber || '-'}, ${pendingChatJobs.length} tersisa).`)
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Prepare chat gagal.')
-  } finally {
-    prepareChatButton.disabled = false
-  }
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => window.setTimeout(resolve, ms))
-}
-
-async function ensureWebchatTab() {
-  const tab = await getActiveTab()
-  if (isShopeeWebchatUrl(tab.url)) return tab
-  const existing = await chrome.tabs.query({
-    url: [
-      'https://seller.shopee.co.id/new-webchat/conversations*',
-      'https://seller.shopee.com/new-webchat/conversations*',
-    ],
-  })
-  if (existing[0]?.id) {
-    await chrome.tabs.update(existing[0].id, { active: true })
-    if (existing[0].windowId) await chrome.windows.update(existing[0].windowId, { focused: true }).catch(() => undefined)
-    return existing[0]
-  }
-  return chrome.tabs.create({ url: getShopeeWebchatUrl(tab.url) })
-}
-
-async function sendMessageReady(tabId, message, attempts = 4) {
-  let lastError = null
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    setStatus(`Menyinkronkan ${orders.length} pesanan…`)
+    updatePaktiOrderSyncBadge('syncing')
     try {
-      return await chrome.tabs.sendMessage(tabId, message)
+      const config = await readConfig()
+      const result = await requestApi('/api/import/shopee/orders', config, {
+        method: 'POST', body: JSON.stringify({ orders }),
+      })
+      setStatus(`Sinkron selesai. ${result?.imported ?? 0} baru, ${result?.updated ?? 0} diperbarui, ${result?.skipped ?? 0} dilewati.`, 'success')
+      updatePaktiOrderSyncBadge('success')
     } catch (error) {
-      lastError = error
-      if (!isMissingContentScriptError(error)) throw error
-      await sleep(2000)
+      updatePaktiOrderSyncBadge('error')
+      throw error
     }
-  }
-  throw new Error(
-    lastError instanceof Error
-      ? `Tab Shopee belum siap (${lastError.message}). Reload tab lalu coba lagi.`
-      : 'Tab Shopee belum siap. Reload tab lalu coba lagi.',
-  )
+  })
 }
 
-async function reloadActiveTab() {
-  try {
-    const tab = await getActiveTab()
-    await chrome.tabs.reload(tab.id)
-    setStatus('Tab di-reload. Tunggu halaman siap (±5 detik) lalu klik Kirim lagi.')
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Gagal reload tab.')
-  }
+async function prepareShippingChats() {
+  await runAction(async () => {
+    setStatus('Memeriksa pesanan yang sudah dikirim…')
+    const { data } = await requestActiveTab('shipping', { type: 'PAKTI_PREPARE_VISIBLE_SHIPPING_CHATS' })
+    const created = data?.created?.length ?? 0
+    const skipped = data?.skipped?.length ?? 0
+    if (created === 0) {
+      const reason = data?.skipped?.find((item) => item.reason)?.reason
+      setStatus(reason || 'Tidak ada chat pengiriman baru untuk pesanan di halaman ini.')
+    } else {
+      const skippedText = skipped ? ` ${skipped} pesanan dilewati.` : ''
+      setStatus(`${created} chat pengiriman masuk antrean.${skippedText} Buka Webchat untuk memprosesnya.`, 'success')
+    }
+  })
+}
+
+async function refreshChatJobs(config) {
+  const jobs = await requestApi('/api/chat-sends/pending?preview=1', config)
+  renderChatJobs(jobs)
+}
+
+async function loadPendingChatJobs(quiet = false) {
+  await runAction(async () => {
+    if (!quiet) setStatus('Memuat antrean…')
+    try {
+      await refreshChatJobs(await readConfig())
+      if (!quiet) setStatus('')
+    } catch (error) {
+      if (chatJobList.hidden) queueEmpty.textContent = 'Antrean belum bisa dimuat.'
+      throw error
+    }
+  })
+}
+
+async function autoPrepareReadyVideoChats() {
+  await runAction(async () => {
+    const config = await readConfig()
+    setStatus('Menyiapkan bukti QC dan packing hari ini…')
+    const result = await requestApi('/api/chat-sends/auto-prepare-ready', config, {
+      method: 'POST', body: JSON.stringify({ limit: 5, taskType: 'all' }),
+    })
+    await refreshChatJobs(config)
+    const created = result?.created?.length ?? 0
+    const failed = result?.failed?.length ?? 0
+    setStatus(failed
+      ? `${created} bukti masuk antrean. ${failed} gagal disiapkan.`
+      : created ? `${created} bukti masuk antrean.` : 'Tidak ada bukti baru yang perlu diantrekan.',
+    failed ? 'warning' : created ? 'success' : 'info')
+  })
+}
+
+async function prepareShopeeChat() {
+  const job = getSelectedChatJob()
+  if (!job) return
+  await runAction(async () => {
+    const config = await readConfig()
+    setStatus(`Memproses bukti untuk @${job.buyerUsername}…`)
+    try {
+      const { job: sentJob } = await requestActiveTab('webchat', { type: 'PAKTI_SEND_CLAIMED_CHAT', id: job.id })
+      if (sentJob?.status !== 'sent') throw new Error('Pengiriman bukti belum terkonfirmasi.')
+      renderChatJobs(pendingChatJobs.filter((item) => item.id !== job.id))
+      setStatus(`Bukti terkirim ke @${sentJob.buyerUsername}.`, 'success')
+    } finally {
+      await refreshChatJobs(config).catch(() => undefined)
+    }
+  })
 }
 
 async function retryFailedJobs() {
-  retryFailedButton.disabled = true
-  try {
-    const config = await saveConfig()
-    setStatus('Mengecek job yang gagal...')
+  await runAction(async () => {
+    const config = await readConfig()
+    setStatus('Memeriksa chat yang gagal…')
     const [videoRecent, shippingRecent] = await Promise.all([
       requestApi('/api/chat-sends/recent?limit=20', config),
       requestApi('/api/shopee/shipping-chat/recent?limit=20', config),
     ])
-    const failedVideo = (videoRecent || []).filter((job) => job.status === 'failed' || job.status === 'cancelled')
-    const failedShipping = (shippingRecent || []).filter((job) => job.status === 'failed' || job.status === 'cancelled')
+    const needsReview = (videoRecent ?? []).filter((job) => job.deliveryState === 'unconfirmed').length
+    const retriable = (job) => !job.deliveryState && (job.status === 'failed' || job.status === 'cancelled')
+    const candidates = [
+      ...(videoRecent ?? []).filter(retriable).slice(0, 10).map((job) => `/api/chat-sends/${encodeURIComponent(job.id)}/retry`),
+      ...(shippingRecent ?? []).filter(retriable).slice(0, 10).map((job) => `/api/shopee/shipping-chat/${encodeURIComponent(job.id)}/retry`),
+    ]
     let retried = 0
-    for (const job of failedVideo.slice(0, 10)) {
+    for (const route of candidates) {
       try {
-        await requestApi(`/api/chat-sends/${encodeURIComponent(job.id)}/retry`, config, { method: 'POST' })
+        await requestApi(route, config, { method: 'POST' })
         retried += 1
       } catch {
-        // Lanjut ke job berikutnya; yang gagal tetap terlihat di antrean.
+        // Continue with eligible jobs when an individual retry fails.
       }
     }
-    for (const job of failedShipping.slice(0, 10)) {
-      try {
-        await requestApi(`/api/shopee/shipping-chat/${encodeURIComponent(job.id)}/retry`, config, { method: 'POST' })
-        retried += 1
-      } catch {
-        // Lanjut ke job berikutnya.
-      }
-    }
-    const jobs = await requestApi('/api/chat-sends/pending', config)
-    renderChatJobs(jobs)
-    setStatus(retried === 0 ? 'Tidak ada job gagal yang bisa dicoba lagi.' : `${retried} job dikembalikan ke antrean. Buka tab Webchat agar terkirim otomatis.`)
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Gagal retry job.')
-  } finally {
-    retryFailedButton.disabled = false
-  }
+    await refreshChatJobs(config)
+    const result = retried ? `${retried} chat diantrekan ulang.` : 'Tidak ada chat yang diantrekan ulang.'
+    const review = needsReview ? ` Periksa ${needsReview} job di halaman Shopee Pakti.` : ''
+    const remaining = candidates.length - retried
+    const skipped = remaining ? ` ${remaining} chat gagal diantrekan ulang.` : ''
+    setStatus(result + skipped + review, needsReview || remaining ? 'warning' : retried ? 'success' : 'info')
+  })
 }
 
-async function openShopeeUrl(url) {
-  try {
-    await chrome.tabs.create({ url })
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : 'Gagal membuka tab Shopee.')
-  }
+async function reloadActiveTab() {
+  await runAction(async () => {
+    const tab = await getActiveTab()
+    await chrome.tabs.reload(tab.id)
+    setStatus('Tab Shopee dimuat ulang. Tunggu hingga halaman siap.', 'success')
+  })
 }
 
-readConfig().then(async (config) => {
-  apiBaseUrlInput.value = config.apiBaseUrl
-  apiKeyInput.value = config.apiKey
-  // Konfigurasi jarang diubah: lipat kecuali belum pernah diisi.
-  if (configPanel) configPanel.open = !config.apiKey
-  if (configHint) configHint.textContent = config.apiKey ? 'tersimpan' : 'belum diisi'
-  getActiveTab()
-    .then((tab) => {
-      applyPageMode(getPageMode(tab.url))
-    })
-    .catch(() => {
-      applyPageMode({ key: 'unsupported', label: 'Tab tidak terbaca', tone: 'bad' })
-    })
-  // Auto-load pending jobs agar user tidak perlu klik Load lagi setelah dari Pakti web
-  void loadPendingChatJobs().catch(() => undefined)
+document.querySelector('#settingsButton').addEventListener('click', () => {
+  void openSettings().catch(() => setStatus('Pengaturan tidak bisa dibuka.', 'error'))
 })
+document.querySelector('#closeSettingsButton').addEventListener('click', () => configPanel.close())
+configForm.addEventListener('submit', saveSettings)
+apiBaseUrlInput.addEventListener('input', () => { settingsError.hidden = true })
+toggleKeyButton.addEventListener('click', () => setKeyVisibility(apiKeyInput.type === 'password'))
 
-saveButton.addEventListener('click', async () => {
-  await saveConfig()
-  setStatus('Konfigurasi tersimpan.')
-})
-toggleKeyButton.addEventListener('click', () => {
-  const showing = apiKeyInput.type === 'text'
-  apiKeyInput.type = showing ? 'password' : 'text'
-  toggleKeyButton.textContent = showing ? '👁' : '🙈'
-  toggleKeyButton.setAttribute('aria-label', showing ? 'Tampilkan API key' : 'Sembunyikan API key')
-})
+document.querySelector('#openOrderPageButton').addEventListener('click', () => void openRoute('toship', SHOPEE_ORDER_SYNC_URL))
+document.querySelector('#openShippingPageButton').addEventListener('click', () => void openRoute('shipping', SHOPEE_SHIPPING_CHAT_URL))
+document.querySelector('#openWebchatButton').addEventListener('click', () => void openRoute('webchat', webchatUrl()))
 syncButton.addEventListener('click', syncOrders)
-openOrderPageButton.addEventListener('click', () => void openShopeeUrl(SHOPEE_ORDER_SYNC_URL))
 prepareShippingChatsButton.addEventListener('click', prepareShippingChats)
-openShippingPageButton.addEventListener('click', () => void openShopeeUrl(SHOPEE_SHIPPING_CHAT_URL))
-openWebchatButton.addEventListener('click', () => getActiveTab().then(
-  (tab) => openShopeeUrl(getShopeeWebchatUrl(tab.url)),
-  () => openShopeeUrl(getShopeeWebchatUrl('')),
-))
-autoPrepareButton.addEventListener('click', autoPrepareReadyVideoChats)
-loadChatJobsButton.addEventListener('click', loadPendingChatJobs)
+chatJobOptions.addEventListener('change', updateControls)
+loadChatJobsButton.addEventListener('click', () => void loadPendingChatJobs())
 prepareChatButton.addEventListener('click', prepareShopeeChat)
-reloadTabButton.addEventListener('click', reloadActiveTab)
+autoPrepareButton.addEventListener('click', autoPrepareReadyVideoChats)
 retryFailedButton.addEventListener('click', retryFailedJobs)
+reloadTabButton.addEventListener('click', reloadActiveTab)
+
+void getActiveTab()
+  .then((tab) => {
+    activeTabUrl = tab.url || ''
+    const mode = getPageMode(activeTabUrl)
+    applyPageMode(mode)
+    if (mode === 'webchat') void loadPendingChatJobs(true)
+  })
+  .catch(() => applyPageMode('unavailable'))

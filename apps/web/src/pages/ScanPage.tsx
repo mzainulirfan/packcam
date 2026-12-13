@@ -15,12 +15,12 @@ import {
   closePackingSessionApi,
   createPackingSessionApi,
   createServerRecordingDraftApi,
-  deleteServerRecordingApi,
   finalizeServerRecordingApi,
   readActivePackingSessionApi,
   readDashboardSummaryApi,
   readMyPackingSessionsApi,
   readPackingPreviewByResiApi,
+  readServerRecordingsByResiApi,
   readServerSettingsApi,
   readShopeeOrderByResiApi,
   reopenPackingSessionApi,
@@ -74,6 +74,7 @@ export function ScanPage() {
   const [shiftSummary, setShiftSummary] = useState<DashboardSummary | null>(null)
   const [photoStaging, setPhotoStaging] = useState<{ resi: string; blob: Blob; previewUrl: string; startedAt: Date } | null>(null)
   const [skipAutoPhoto, setSkipAutoPhoto] = useState(false)
+  const lastAutoPhotoAttempt = useRef<string | null>(null)
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null)
   const currentProcessingResiRef = useRef<string | null>(null)
   const cameraDevices = useCameraDevices(true)
@@ -219,7 +220,8 @@ export function ScanPage() {
         return
       }
       if (isPackingTask && packingMediaType === 'photo') {
-        setScanAlert({ kind: 'success', message: `Resi ${trimmed} siap difoto — otomatis mengambil foto...` })
+        lastAutoPhotoAttempt.current = null
+        setScanAlert({ kind: 'info', message: `Memeriksa status QC untuk ${trimmed}.` })
         if (repeatQcResi && trimmed === repeatQcResi) {
           clearRepeatQcResi()
           setRepeatQcResi(null)
@@ -407,6 +409,10 @@ export function ScanPage() {
     }
     setPackingCaptureLoading(true)
     try {
+      const records = await readServerRecordingsByResiApi(resi)
+      if (!records.some((record) => record.taskType === 'qc' && record.status === 'completed')) {
+        throw new Error('Selesaikan QC resi ini sebelum mengambil foto packing.')
+      }
       const canvas = document.createElement('canvas')
       canvas.width = videoEl.videoWidth
       canvas.height = videoEl.videoHeight
@@ -432,9 +438,9 @@ export function ScanPage() {
     if (!photoStaging || !activePackingSession) return
     const { resi, blob, startedAt } = photoStaging
     const progress = getRecordingTaskProgress(resi)
-    if (progress?.packing?.status === 'completed' && lastPhotoId && progress.packing.id === lastPhotoId) {
-      try { await deleteServerRecordingApi(progress.packing.id); await refreshRecordingsFromServer(); setRecordingCacheTick((v) => v + 1) } catch { /* ignore */ }
-    }
+    const replaceRecordingId = progress?.packing?.status === 'completed' && progress.packing.id === lastPhotoId
+      ? progress.packing.id
+      : null
     setPackingCaptureLoading(true)
     try {
       const draft = await createServerRecordingDraftApi({
@@ -445,6 +451,7 @@ export function ScanPage() {
         mediaType: 'photo',
         mimeType: 'image/jpeg',
         packingSessionId: activePackingSession.id,
+        replaceRecordingId,
       })
       await appendServerRecordingChunkApi(draft.id, blob)
       const finalized = await finalizeServerRecordingApi(draft.id, { endTime: new Date().toISOString() })
@@ -509,7 +516,9 @@ export function ScanPage() {
     if (skipAutoPhoto) { queueMicrotask(() => setSkipAutoPhoto(false)); return }
     if (!isPackingTask || packingMediaType !== 'photo' || !currentProcessingResi?.trim() || packingCaptureLoading || !activePackingSession || !cameraVideoRef.current || photoStaging || lastPhotoResi === currentProcessingResi.trim()) return
     const resi = currentProcessingResi.trim()
+    if (lastAutoPhotoAttempt.current === resi) return
     const timer = window.setTimeout(() => {
+      lastAutoPhotoAttempt.current = resi
       void stagePhotoCapture(resi)
     }, 450)
     return () => window.clearTimeout(timer)

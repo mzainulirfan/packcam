@@ -5,7 +5,6 @@ import {
   findRecordingById,
   hydrateRecordings,
   recoverIncompleteRecordings,
-  invalidateCompletedRecordingsForResi,
   saveRecordingArtifact,
   saveRecordingChunk,
   setRecordingError,
@@ -90,6 +89,7 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
   const recorderRef = useRef<MediaRecorder | null>(null)
   const sessionRef = useRef<RecordingSessionRef>(null)
   const queuedResiRef = useRef<string | null>(null)
+  const startingResiRef = useRef<string | null>(null)
   const stopPromiseResolverRef = useRef<((message: string) => void) | null>(null)
 
   const supportsRecorder = useMemo(() => typeof MediaRecorder !== 'undefined', [])
@@ -276,7 +276,6 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
     }
 
     const nextResi = queuedResiRef.current
-    queuedResiRef.current = null
 
     if (nextResi) {
       setState((current) => ({
@@ -291,6 +290,10 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
       })
 
       const started = await startRecording(nextResi)
+      if (!started) {
+        queuedResiRef.current = null
+        setState((current) => ({ ...current, queuedResi: null }))
+      }
       const finalMessage = started
         ? `Rekaman ${snapshot.resiNumber} tersimpan. Rekaman baru dimulai untuk ${nextResi}.`
         : `Rekaman ${snapshot.resiNumber} tersimpan, tetapi gagal memulai resi ${nextResi}.`
@@ -319,6 +322,7 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
   }
 
   async function startRecording(resiNumber: string) {
+    if (startingResiRef.current) return false
     if (!stream) {
       void reportServerLastErrorApi('Kamera belum aktif.').catch(() => undefined)
       setState((current) => ({
@@ -357,7 +361,11 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
       packingSessionId: packingSessionId ?? null,
     })
 
+    startingResiRef.current = resiNumber
     try {
+      const previousQc = operatorIdentity.taskType === 'qc' && repeatQcTarget === resiNumber
+        ? findLatestRecordingByResiAndTask(resiNumber, 'qc')
+        : null
       await createServerRecordingDraftApi({
         id: draft.id,
         resiNumber: draft.resiNumber,
@@ -369,6 +377,7 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
         note: draft.note,
         mediaType: draft.mediaType,
         packingSessionId: draft.packingSessionId,
+        replaceRecordingId: previousQc?.status === 'completed' ? previousQc.id : null,
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Gagal membuat draft recording.'
@@ -380,6 +389,8 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
         message,
       }))
       return false
+    } finally {
+      startingResiRef.current = null
     }
 
     logScanEvent(
@@ -452,6 +463,9 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
       return true
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Gagal memulai rekaman.'
+      recorderRef.current = null
+      sessionRef.current = null
+      setRecordingError(draft.id, message)
       void reportServerLastErrorApi(message).catch(() => undefined)
       setState((current) => ({
         ...current,
@@ -471,7 +485,7 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
         : 'Tidak ada rekaman aktif.'
     }
 
-    if (state.mode === 'stopping' || state.mode === 'saving') {
+    if (recorder.state === 'inactive') {
       return state.message
     }
 
@@ -565,25 +579,6 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
       }
     }
 
-    if (isRepeatQcTarget) {
-      try {
-        await invalidateCompletedRecordingsForResi(resiNumber)
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Gagal menyiapkan ulang QC.'
-        void reportServerLastErrorApi(message).catch(() => undefined)
-        setState((current) => ({
-          ...current,
-          message,
-        }))
-        return {
-          accepted: false,
-          action: 'error',
-          message,
-          resiNumber,
-        }
-      }
-    }
-
     if (operatorIdentity.taskType === 'packing' && qcRecording?.status !== 'completed') {
       const message = 'Resi ini belum selesai QC, packing belum bisa dimulai.'
       logScanEvent(
@@ -632,6 +627,18 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
       }
     }
 
+    const waitingResi = startingResiRef.current ?? queuedResiRef.current
+    if (waitingResi) {
+      const sameResi = waitingResi === resiNumber
+      return {
+        accepted: sameResi,
+        action: sameResi ? 'queued' : 'error',
+        message: sameResi
+          ? `Resi ${waitingResi} sudah menunggu giliran.`
+          : `Resi ${waitingResi} masih menunggu. Scan ulang ${resiNumber} setelah rekaman berikutnya dimulai.`,
+        resiNumber,
+      }
+    }
     if (state.mode === 'idle' && !recorderRef.current) {
       const started = await startRecording(resiNumber)
       return {
@@ -641,7 +648,6 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
         resiNumber,
       }
     }
-
     queuedResiRef.current = resiNumber
     setState((current) => ({
       ...current,
@@ -653,7 +659,7 @@ export function useRecordingSession({ stream, settings, operatorName, operatorCo
           : 'Menyimpan data/video...',
     }))
 
-    if (state.mode === 'recording') {
+    if (recorderRef.current?.state === 'recording') {
       void stopCurrentRecording()
     }
 

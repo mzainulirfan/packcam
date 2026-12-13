@@ -13,6 +13,7 @@ declare module 'better-sqlite3' {
   export default class Database {
     constructor(filename: string, options?: { readonly?: boolean; fileMustExist?: boolean })
     prepare<T = unknown>(sql: string): Statement<T>
+    transaction<TArgs extends unknown[], TReturn>(callback: (...args: TArgs) => TReturn): (...args: TArgs) => TReturn
     exec(sql: string): void
     pragma(sql: string): void
     close(): void
